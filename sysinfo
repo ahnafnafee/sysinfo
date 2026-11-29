@@ -41,6 +41,7 @@ try:
     from rich.console import Console, Group
     from rich.live import Live
     from rich.panel import Panel
+    from rich.segment import Segment
     from rich.table import Table
     from rich.text import Text
 except ImportError as exc:
@@ -356,6 +357,7 @@ class Sampler:
     def __init__(self, specs):
         self.specs = specs
         self.gpu = GpuReader()
+        self.process_details = {}
         self.net = psutil.net_io_counters(pernic=True)
         psutil.cpu_percent(None)
         for p in psutil.process_iter():
@@ -435,6 +437,52 @@ class Sampler:
                 "gpus": devices, "gpu_processes": gpu_processes, "processes": processes,
                 "filesystems": filesystems, "network": interfaces, "notes": list(dict.fromkeys(notes))}
 
+    def enrich_processes(self, data, args):
+        """Fetch wide-row details only for live leaders; reuse them on redraws."""
+        selected = selected_processes(data, args)
+        targets = {}
+        for section in ("cpu", "ram"):
+            if section in args.sections:
+                for process in leaders(selected, section + "_percent", args.top):
+                    targets[process["pid"]] = process
+        gpu_rows = [p for p in data["gpu_processes"] if args.user is None or p["user"] == args.user]
+        if "gpu" in args.sections:
+            visible = gpu_rows if args.full and args.auto_top else sorted(gpu_rows, key=lambda p: -(p["vram_bytes"] or 0))[:args.top]
+            for process in visible:
+                targets.setdefault(process["pid"], process)
+        now = time.monotonic()
+        all_rows = {p["pid"]: p for p in data["processes"]}
+        live_pids = set(all_rows) | {p["pid"] for p in gpu_rows}
+        self.process_details = {pid: entry for pid, entry in self.process_details.items() if pid in live_pids}
+        for pid, row in targets.items():
+            # View changes reuse details already attached to this sampled frame.
+            if "exe" in row:
+                continue
+            details = {"exe": None, "cmdline": None, "status": None, "threads": None}
+            try:
+                process = psutil.Process(pid)
+                with process.oneshot():
+                    info = process.as_dict(attrs=["create_time", "status", "num_threads"], ad_value=None)
+                    cached = self.process_details.get(pid)
+                    identity = info["create_time"]
+                    if identity is not None and cached and cached["identity"] == identity and now - cached["when"] < 5:
+                        details.update(cached["details"])
+                    else:
+                        details.update(process.as_dict(attrs=["exe", "cmdline"], ad_value=None))
+                        self.process_details[pid] = {"identity": identity, "when": now,
+                                                     "details": {k: details[k] for k in ("exe", "cmdline")}}
+                    details.update(status=info["status"], threads=info["num_threads"])
+            except psutil.NoSuchProcess:
+                details["status"] = "exited"
+            except (psutil.AccessDenied, psutil.ZombieProcess):
+                pass
+            row.update(details)
+            if pid in all_rows:
+                all_rows[pid].update(details)
+            for gpu_row in gpu_rows:
+                if gpu_row["pid"] == pid:
+                    gpu_row.update(details)
+
 
 def literal(value, style=""):
     # Do not interpret executable names, usernames, or paths as Rich markup.
@@ -503,6 +551,194 @@ def table(title, columns, args, compact=False):
     return t
 
 
+def process_text(value):
+    """Keep process paths and arguments on one line, without control codes."""
+    if value is None:
+        return literal(None)
+    return literal("".join(f"\\x{ord(char):02x}" if ord(char) < 32 or ord(char) == 127 else char for char in str(value)))
+
+
+def command_text(process):
+    argv = process.get("cmdline")
+    return process_text(shlex.join(argv) if argv else None)
+
+
+class ProcessScroll:
+    """Independent offsets and focus for the CPU/RAM and GPU process panes."""
+    def __init__(self):
+        self.offsets = {}
+        self.limits = {}
+        self.available = []
+        self.active = None
+        self.layout_cache = None
+
+    def sync(self, panes):
+        self.available = panes
+        if self.active not in panes:
+            self.active = panes[0] if panes else None
+
+    def extent(self, pane, maximum):
+        self.limits[pane] = maximum
+        self.offsets[pane] = min(maximum, max(0, self.offsets.get(pane, 0)))
+        return self.offsets[pane]
+
+    def handle(self, key):
+        if key == "tab" and self.available:
+            self.active = self.available[(self.available.index(self.active) + 1) % len(self.available)]
+            return True
+        if self.active is None:
+            return False
+        offset = self.offsets.get(self.active, 0)
+        maximum = self.limits.get(self.active, 0)
+        if key in {"left", "h"}:
+            offset -= 8
+        elif key in {"right", "l"}:
+            offset += 8
+        elif key == "page_left":
+            offset -= 32
+        elif key == "page_right":
+            offset += 32
+        elif key in {"home", "0"}:
+            offset = 0
+        elif key == "end":
+            offset = maximum
+        else:
+            return False
+        self.offsets[self.active] = min(maximum, max(0, offset))
+        return True
+
+
+class TerminalKeys:
+    """Decode whole terminal keys, including escape sequences split by reads."""
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        keys = []
+        while self.buffer:
+            if self.buffer[0] != 27:
+                byte = self.buffer.pop(0)
+                if byte == 9:
+                    keys.append("tab")
+                elif 32 <= byte < 127:
+                    keys.append(chr(byte).lower())
+                continue
+            if len(self.buffer) < 2:
+                break
+            if self.buffer[1] not in (ord("["), ord("O")):
+                del self.buffer[:1]
+                continue
+            end = next((i for i in range(2, len(self.buffer)) if 0x40 <= self.buffer[i] <= 0x7e), None)
+            if end is None:
+                if len(self.buffer) > 64:
+                    self.buffer.clear()
+                break
+            parameters = bytes(self.buffer[2:end]).decode("ascii", errors="ignore")
+            final = chr(self.buffer[end])
+            del self.buffer[:end + 1]
+            key = None
+            if final in {"C", "D"}:
+                key = "right" if final == "C" else "left"
+                if ";" in parameters:
+                    key = "page_" + key
+            elif final in {"H", "F"}:
+                key = "home" if final == "H" else "end"
+            elif final == "~":
+                key = {"1": "home", "7": "home", "4": "end", "8": "end"}.get(parameters.split(";")[0])
+            if key is not None:
+                keys.append(key)
+        return keys
+
+
+def slice_cells(line, start, width):
+    """Crop styled Rich segments by terminal cells, including wide Unicode."""
+    portions = list(Segment.divide(line, [start, start + width]))
+    selected = portions[1] if len(portions) > 1 else []
+    return Segment.adjust_line_length(selected, width)
+
+
+class ProcessViewport:
+    """Render one-line wide rows, with pinned identity and a scrollable body."""
+    def __init__(self, title, columns, rows, args, scroll, pane, pinned):
+        self.title, self.args, self.scroll, self.pane = title, args, scroll, pane
+        minimum = {"PID": 7, "Owner": 10, "CPU%": 7, "RAM%": 7, "GPU%": 7, "VRAM%": 7,
+                   "VRAM": 10, "RAM (RSS)": 10, "Process": 20, "State": 10, "Threads": 7,
+                   "Executable": 32, "Command line": 48}
+        self.widths = [min(4096, max(len(name), minimum.get(name, 0),
+                                   max((row[i].cell_len for row in rows), default=0)))
+                       for i, (name, _) in enumerate(columns)]
+        self.width = sum(self.widths) + 2 * (len(columns) - 1)
+        self.pinned = pinned
+        self.headers = [name for name, _ in columns]
+        # Explicit spacer columns keep cell positions exact; Rich's padding
+        # measurement otherwise includes the disabled outer edges.
+        self.table = Table(box=None, padding=0, pad_edge=False, header_style="bold", width=self.width)
+        for i, ((name, right), width) in enumerate(zip(columns, self.widths)):
+            self.table.add_column(name, width=width, no_wrap=True, overflow="crop", justify="right" if right else "left")
+            if i < len(columns) - 1:
+                self.table.add_column("", width=2, no_wrap=True)
+        for row in rows:
+            cells = []
+            for cell, width in zip(row, self.widths):
+                cell.no_wrap = True
+                cell.overflow = "crop"
+                if cell.cell_len > width:
+                    cell.truncate(width, overflow="ellipsis")
+                cells.extend([cell, Text("")])
+            self.table.add_row(*cells[:-1])
+
+    def __rich_console__(self, console, options):
+        width = options.max_width
+        pinned = self.pinned
+        frozen = sum(self.widths[:pinned]) + 2 * pinned
+        # Leave space for data when a long owner name meets a small terminal.
+        while pinned and frozen > max(0, width - 24):
+            pinned -= 1
+            frozen = sum(self.widths[:pinned]) + 2 * pinned if pinned else 0
+        divider = 1 if frozen else 0
+        body_width = max(1, width - frozen - divider)
+        content_width = self.width - frozen
+        maximum = max(0, content_width - body_width)
+        offset = self.scroll.extent(self.pane, maximum)
+        focused = self.scroll.active == self.pane
+        status = Text()
+        if maximum:
+            track = 10 if width >= 80 else 5
+            thumb = max(1, round(track * body_width / content_width))
+            position = round((track - thumb) * offset / maximum)
+            status.append(" <" if self.args.plain else " ◀", style="cyan" if offset else "dim")
+            status.append(("-" if self.args.plain else "─") * position, style="dim")
+            status.append(("=" if self.args.plain else "━") * thumb, style="cyan" if focused else "dim")
+            status.append(("-" if self.args.plain else "─") * (track - thumb - position), style="dim")
+            status.append("> " if self.args.plain else "▶ ", style="cyan" if offset < maximum else "dim")
+            status.append(f"{offset}/{maximum}", style="cyan" if focused else "dim")
+        heading = process_text(("> " if self.args.plain else "▶ ") if focused else "  ")
+        heading.append(self.title, style="bold cyan" if focused else "cyan")
+        heading.truncate(max(0, width - status.cell_len), overflow="ellipsis")
+        heading.append(" " * max(0, width - status.cell_len - heading.cell_len))
+        heading.append_text(status)
+        yield heading
+        lines = console.render_lines(self.table, options.update_width(self.width), pad=True)
+        for row_index, line in enumerate(lines):
+            if frozen:
+                yield from slice_cells(line, 0, frozen)
+                yield Segment("|" if self.args.plain else "│", console.get_style("dim"))
+            body = slice_cells(line, frozen + offset, body_width)
+            if row_index == 0 and offset:
+                start = frozen + offset
+                column_start = 0
+                for name, column_width in zip(self.headers, self.widths):
+                    if column_start < start < column_start + column_width:
+                        label = Text(name + (" >" if self.args.plain else " ↪"))
+                        label.truncate(min(body_width, column_start + column_width - start), overflow="crop")
+                        body = [Segment(label.plain, console.get_style("bold"))] + slice_cells(body, label.cell_len, body_width - label.cell_len)
+                        break
+                    column_start += column_width + 2
+            yield from body
+            yield Segment.line()
+
+
 def header(data, args, compact=False):
     s, m, swap = data["system"], data["memory"], data["swap"]
     if compact:
@@ -534,7 +770,7 @@ def header(data, args, compact=False):
     return Panel(t, title="[bold cyan]SYSTEM CONFIGURATION & USAGE", border_style="cyan", box=box.ASCII if args.plain else box.ROUNDED)
 
 
-def gpu_tables(data, args, compact=False, limit=None, terminal_width=80):
+def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=None):
     devices = data["gpus"]
     if not devices:
         parts = [literal("GPU: live NVIDIA metrics unavailable", "yellow")]
@@ -567,11 +803,26 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80):
         title += f" · showing {len(visible)}/{len(rows)} by VRAM"
     cols = [("GPU", False), ("PID", True), ("Owner", False), ("GPU%", True),
             ("VRAM", True), ("VRAM%", True), ("Process", False)]
-    ptable = table(title, cols, args, compact)
+    wide = compact and scroll is not None
+    if wide:
+        cols += [("CPU%", True), ("RAM%", True), ("RAM (RSS)", True), ("Type", False),
+                 ("State", False), ("Threads", True), ("Executable", False), ("Command line", False)]
+    cells = []
     for p in visible:
-        ptable.add_row(literal(p["gpu_index"]), literal(p["pid"]), literal(p["user"] or "?"),
+        row = [literal(p["gpu_index"]), literal(p["pid"]), process_text(p["user"] or "?"),
                        table_percent(p["gpu_percent"], args, compact, terminal_width), literal(size(p["vram_bytes"])),
-                       table_percent(p["vram_percent"], args, compact, terminal_width), literal(Path(p["command"]).name))
+                       table_percent(p["vram_percent"], args, compact, terminal_width), process_text(Path(p["command"]).name)]
+        if wide:
+            row += [percent(p.get("cpu_core_percent") if args.cpu_per_core else p.get("cpu_percent")), percent(p.get("ram_percent")),
+                    literal(size(p.get("ram_bytes"))), literal(p["type"]), process_text(p.get("status")), literal(p.get("threads")),
+                    process_text(p.get("exe") or p["command"]), command_text(p)]
+        cells.append(row)
+    if wide:
+        ptable = ProcessViewport(title, cols, cells, args, scroll, "gpu", pinned=3)
+    else:
+        ptable = table(title, cols, args, compact)
+        for row in cells:
+            ptable.add_row(*row)
     parts = [t, ptable if rows else literal("No GPU processes reported for this selection.", "dim")]
     if args.full and not compact and visible:
         paths = Table.grid(padding=(0, 2))
@@ -591,14 +842,26 @@ def leaders(processes, key, n):
     return sorted(processes, key=lambda p: (-(p.get(key) or 0), -(p.get("ram_bytes") or 0), p["pid"]))[:n]
 
 
-def process_table(rows, title, args, compact=False, terminal_width=80):
-    t = table(title, [("PID", True), ("Owner", False), ("CPU%", True), ("RAM%", True),
-                      ("RAM (RSS)", True), ("Process", False)], args, compact)
+def process_table(rows, title, args, compact=False, terminal_width=80, scroll=None):
+    wide = compact and scroll is not None
+    columns = [("PID", True), ("Owner", False), ("CPU%", True), ("RAM%", True),
+               ("RAM (RSS)", True), ("Process", False)]
+    if wide:
+        columns += [("State", False), ("Threads", True), ("Executable", False), ("Command line", False)]
+    cells = []
     for p in rows:
         cpu = p["cpu_core_percent"] if args.cpu_per_core else p["cpu_percent"]
-        t.add_row(literal(p["pid"]), literal(p["user"]), percent(cpu) if args.cpu_per_core else table_percent(cpu, args, compact, terminal_width),
+        row = [literal(p["pid"]), process_text(p["user"]), percent(cpu) if args.cpu_per_core else table_percent(cpu, args, compact, terminal_width),
                   table_percent(p["ram_percent"], args, compact, terminal_width),
-                  literal(size(p["ram_bytes"])), literal(p["name"]))
+                  literal(size(p["ram_bytes"])), process_text(p["name"])]
+        if wide:
+            row += [process_text(p.get("status")), literal(p.get("threads")), process_text(p.get("exe")), command_text(p)]
+        cells.append(row)
+    if wide:
+        return ProcessViewport(title, columns, cells, args, scroll, "processes", pinned=2)
+    t = table(title, columns, args, compact)
+    for row in cells:
+        t.add_row(*row)
     return t
 
 
@@ -847,7 +1110,7 @@ def resource_summary(data, args, compact=False):
                                    border_style="cyan", box=box.ASCII if args.plain else box.ROUNDED)
 
 
-def process_views(data, args, console, compact=False, limit=None):
+def process_views(data, args, console, compact=False, limit=None, scroll=None):
     processes = selected_processes(data, args)
     count = args.top if limit is None else limit
     keys = [k for k in ("cpu", "ram") if k in args.sections]
@@ -863,10 +1126,10 @@ def process_views(data, args, console, compact=False, limit=None):
                 break
             selected.setdefault(p["pid"], p)
         rows = list(selected.values())[:count]
-        return [process_table(rows, f"CPU & RAM leaders · {len(rows)}/{len(processes)} processes", args, compact, console.width)]
+        return [process_table(rows, f"CPU & RAM leaders · {len(rows)}/{len(processes)} processes", args, compact, console.width, scroll)]
     parallel = len(keys) == 2 and console.width >= 160
     width = (console.width - 2) // 2 if parallel else console.width
-    ptables = [process_table(leaders(processes, key + "_percent", count), f"Top {key.upper()} processes · owner included", args, compact, width) for key in keys]
+    ptables = [process_table(leaders(processes, key + "_percent", count), f"Top {key.upper()} processes · owner included", args, compact, width, scroll) for key in keys]
     if parallel:
         grid = Table.grid(expand=True, padding=(0, 2))
         grid.add_column(ratio=1)
@@ -938,7 +1201,7 @@ def notes(data, args):
     return out
 
 
-def view(data, args, console, compact=False, limits=None, history=None, expanded_graphs=False):
+def view(data, args, console, compact=False, limits=None, history=None, expanded_graphs=False, scroll=None):
     limits = limits or {}
     parts = []
     if compact:
@@ -951,9 +1214,9 @@ def view(data, args, console, compact=False, limits=None, history=None, expanded
     if has_graphs:
         parts.append(history_view(data, args, console, history, expanded_graphs))
     if "gpu" in args.sections:
-        parts.extend(gpu_tables(data, args, compact, limits.get("gpu"), console.width))
+        parts.extend(gpu_tables(data, args, compact, limits.get("gpu"), console.width, scroll))
     if "cpu" in args.sections or "ram" in args.sections:
-        parts.extend(process_views(data, args, console, compact, limits.get("processes")))
+        parts.extend(process_views(data, args, console, compact, limits.get("processes"), scroll))
     if "users" in args.sections:
         parts.append(users_table(data, args, compact, limits.get("users"), console.width))
         if args.full and not compact and data["gpu_processes"]:
@@ -967,12 +1230,15 @@ def view(data, args, console, compact=False, limits=None, history=None, expanded
         parts.append(Text(legend, style="dim", no_wrap=True, overflow="ellipsis"))
         parts.append(Text("q Quit  g Graphs  b Bars  f Full/short", style="bold cyan", no_wrap=True, overflow="ellipsis"))
         parts.append(Text("1 Overview  2 GPU  3 CPU  4 RAM  5 Users  6 Storage  7 Network", style="cyan", no_wrap=True, overflow="ellipsis"))
+        if scroll is not None and scroll.available:
+            parts.append(Text("←/→ or h/l Scroll  Home/End  Tab Table" if not args.plain else "Left/Right or h/l Scroll  Home/End  Tab Table",
+                              style="bold cyan", no_wrap=True, overflow="ellipsis"))
     else:
         parts.extend(notes(data, args))
     return Group(*parts)
 
 
-def watch_view(data, args, console, history=None):
+def watch_view(data, args, console, history=None, scroll=None):
     gpu_count = sum(1 for p in data["gpu_processes"] if args.user is None or p["user"] == args.user)
     limits = {"gpu": gpu_count if args.full else min(gpu_count, args.top), "processes": min(len(selected_processes(data, args)), args.top),
               "users": len(user_totals(data, args)) if args.full else args.top,
@@ -983,17 +1249,30 @@ def watch_view(data, args, console, history=None):
     if "cpu" in args.sections or "ram" in args.sections:
         active.append("processes")
     active.extend(k for k in ("users", "storage", "network") if k in args.sections)
+    if scroll is not None:
+        scroll.sync([pane for pane in ("gpu", "processes") if pane in active and limits[pane]])
+        layout_key = (id(data), console.width, console.height, tuple(args.sections), args.full,
+                      args.top, args.sort, args.user, args.plain, args.bars, args.graphs, args.cpu_per_core,
+                      id(history), len(history.frames) if history is not None else 0)
+        if scroll.layout_cache is not None and scroll.layout_cache[0] == layout_key:
+            _, fitted_limits, expanded = scroll.layout_cache
+            return view(data, args, console, compact=True, limits=fitted_limits, history=history,
+                        expanded_graphs=expanded, scroll=scroll)
     expanded = True
     minimum = {"processes": min(2 if {"cpu", "ram"} <= set(args.sections) else 1, limits["processes"])}
     for _ in range(sum(limits.values()) + 2):
-        result = view(data, args, console, compact=True, limits=limits, history=history, expanded_graphs=expanded)
+        result = view(data, args, console, compact=True, limits=limits, history=history, expanded_graphs=expanded, scroll=scroll)
         if len(console.render_lines(result, console.options, pad=False)) <= console.height - 1:
+            if scroll is not None:
+                scroll.layout_cache = (layout_key, limits.copy(), expanded)
             return result
         if expanded and history is not None and args.graphs:
             expanded = False
             continue
         candidates = [k for k in active if limits[k] > minimum.get(k, 1)]
         if not candidates:
+            if scroll is not None:
+                scroll.layout_cache = (layout_key, limits.copy(), expanded)
             return result
         key = max(candidates, key=lambda k: limits[k])
         limits[key] -= 1
@@ -1005,6 +1284,7 @@ def live_dashboard(specs, args, console, interval, cache):
     choices = {"1": ["cpu", "ram", "gpu"], "2": ["gpu"], "3": ["cpu"], "4": ["ram"],
                "5": ["users"], "6": ["storage"], "7": ["network"]}
     history = LiveHistory(args.history)
+    scroll, keyboard = ProcessScroll(), TerminalKeys()
     sampler, data = None, None
     try:
         if settings is not None:
@@ -1012,42 +1292,64 @@ def live_dashboard(specs, args, console, interval, cache):
         cached, age = cache.load("snapshot") if not args.refresh else (None, None)
         if cached is not None:
             cached["_cached_age_seconds"] = age
-        initial = watch_view(cached, args, console) if cached is not None else literal("Sampling CPU, RAM, and GPU activity…", "cyan")
+        initial = watch_view(cached, args, console, scroll=scroll) if cached is not None else literal("Sampling CPU, RAM, and GPU activity…", "cyan")
         with Live(initial, console=console,
                   screen=True, auto_refresh=False, vertical_overflow="ellipsis") as live:
             sampler = Sampler(specs)
             data = sampler.sample(0.2)
+            sampler.enrich_processes(data, args)
             history.record(data, args)
-            live.update(watch_view(data, args, console, history), refresh=True)
+            live.update(watch_view(data, args, console, history, scroll), refresh=True)
             cache.save("snapshot", data)
             deadline = time.monotonic() + interval
+            screen_size = console.size
             while True:
                 remaining = max(0, deadline - time.monotonic())
                 if settings is not None:
                     ready, _, _ = select.select([sys.stdin], [], [], min(0.2, remaining))
                     if ready:
-                        key = os.read(sys.stdin.fileno(), 1).decode(errors="ignore").lower()
-                        if key == "q":
+                        raw = os.read(sys.stdin.fileno(), 4096)
+                        if not raw:
                             break
-                        if key in choices:
-                            args.sections = choices[key]
-                        elif key == "f":
-                            args.full = not args.full
-                            if args.auto_top:
-                                args.top = 10 if args.full else 5
-                        elif key == "g":
-                            args.graphs = not args.graphs
-                        elif key == "b":
-                            args.bars = not args.bars
-                        live.update(watch_view(data, args, console, history), refresh=True)
+                        changed = False
+                        for key in keyboard.feed(raw):
+                            context_changed = False
+                            if key == "q":
+                                return
+                            if key in choices:
+                                args.sections = choices[key]
+                                sampler.enrich_processes(data, args)
+                                context_changed = True
+                            elif key == "f":
+                                args.full = not args.full
+                                if args.auto_top:
+                                    args.top = 10 if args.full else 5
+                                sampler.enrich_processes(data, args)
+                                context_changed = True
+                            elif key == "g":
+                                args.graphs = not args.graphs
+                            elif key == "b":
+                                args.bars = not args.bars
+                            elif not scroll.handle(key):
+                                continue
+                            changed = True
+                            if context_changed:
+                                live.update(watch_view(data, args, console, history, scroll), refresh=True)
+                                changed = False
+                        if changed:
+                            live.update(watch_view(data, args, console, history, scroll), refresh=True)
                 else:
                     time.sleep(min(0.2, remaining))
                 if time.monotonic() >= deadline:
                     data = sampler.sample(0)
+                    sampler.enrich_processes(data, args)
                     history.record(data, args)
-                    live.update(watch_view(data, args, console, history), refresh=True)
+                    live.update(watch_view(data, args, console, history, scroll), refresh=True)
                     cache.save("snapshot", data)
                     deadline = max(deadline + interval, time.monotonic())
+                if console.size != screen_size:
+                    screen_size = console.size
+                    live.update(watch_view(data, args, console, history, scroll), refresh=True)
     finally:
         if data is not None:
             cache.save("snapshot", data, force=True)
@@ -1106,6 +1408,10 @@ metrics are shown as unavailable, never as zero. GPU sampling windows may
 differ from the CPU interval. Root is not required; protected data may be absent.
 The live dashboard limits rows to fit; switch views or take a --full snapshot.
 Live keys: 1-7 switch views; g toggles graphs; b toggles bars; f full/short; q quits.
+Left/Right (or h/l) scroll the focused process table; Home/End jump to its edges.
+Shift+Left/Right scroll faster. Tab switches CPU/RAM vs GPU process tables.
+PID and owner stay visible where space permits; each table remembers its offset.
+Scroll right for process state, threads, executable paths, and command arguments.
 Graphs retain history across views and use a fixed 0-100% scale. Network rate
 graphs scale to their recent peak in bytes/sec. Small terminals use sparklines.
 CPU graphs show whole-machine utilization, including with --cpu-per-core.

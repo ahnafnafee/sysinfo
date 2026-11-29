@@ -67,7 +67,30 @@ retains history when changing views, and uses sparklines in small terminals.
 | `f` | Toggle full/short detail |
 | `g` | Toggle graphs (`--no-graphs` to start hidden) |
 | `b` | Toggle percentage bars |
+| Left/Right, `h`/`l` | Scroll the focused process table horizontally |
+| Shift+Left/Right | Scroll 32 columns at a time |
+| Home/End (`0` also goes Home) | Jump to the table's left/right edge |
+| Tab | Focus the other process table in the overview |
 | `q`, Ctrl+C | Exit and restore the terminal |
+
+CPU/RAM and GPU process tables have independently scrollable rows, with a
+position indicator in their titles. PID and owner (plus the GPU index) stay
+visible where terminal width permits. Scroll right to inspect additional
+CPU/RAM readings for GPU processes, compute/graphics type, process state,
+thread count, executable paths, and command arguments. The command column
+label stays visible when scrolling through long arguments. Each field supports
+up to 4,096 terminal cells. Graphs and hardware summaries remain in place.
+
+Offsets persist across refreshes and view changes, and adapt when the terminal
+resizes. Process details are fetched only for live leader rows; executable and
+argument metadata is cached for five seconds with process-identity checks.
+Scrolling redraws the current sample immediately.
+
+The scrolling and terminal interaction checks run without GPU hardware:
+
+```bash
+/usr/bin/python3 scripts/sysinfo/tests/test_process_view.py
+```
 
 ## Accounting and caching
 
