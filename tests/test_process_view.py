@@ -255,6 +255,134 @@ class MetadataTests(unittest.TestCase):
         self.assertIsNone(data["processes"][0]["cmdline"])
 
 
+class FullSnapshotTests(unittest.TestCase):
+    def test_full_details_wrap_expand_and_deduplicate_pids(self):
+        data = fixture()
+        args = arguments(full=True, top=3)
+        details = app.full_process_details(data, args)
+        previous_count = None
+        for width in (80, 120, 200):
+            lines, text = render(details, width=width)
+            self.assertTrue(all(Segment.get_line_length(line) <= width for line in lines))
+            self.assertTrue(any(Segment.get_line_length(line) == width for line in lines))
+            for pid in (1001, 1002, 1003):
+                self.assertEqual(text.count(f"PID {pid} ·"), 1)
+                self.assertIn(f"COMMAND_END_{pid}", text)
+            self.assertIn("Executable", text)
+            self.assertIn("Command", text)
+            if previous_count is not None:
+                self.assertLessEqual(len(lines), previous_count)
+            previous_count = len(lines)
+
+    def test_full_arguments_are_not_limited_to_live_column_width(self):
+        data = fixture()
+        row = data["processes"][0]
+        row["exe"] = "/opt/" + "z" * 600 + "/EXECUTABLE_TAIL"
+        row["cmdline"] = ["worker", "--literal", "[bold]literal[/bold]", "--long", "q" * 5000, "COMMAND_TAIL"]
+        details = app.full_process_details(data, arguments(full=True, sections=["cpu"], top=1))
+        for width in (80, 200):
+            lines, text = render(details, width=width)
+            self.assertEqual(text.count("z"), 600)
+            self.assertEqual(text.count("q"), 5000)
+            self.assertIn("EXECUTABLE_TAIL", text)
+            self.assertIn("COMMAND_TAIL", text)
+            self.assertIn("[bold]literal[/bold]", text)
+            self.assertTrue(all(Segment.get_line_length(line) <= width for line in lines))
+
+    def test_gpu_full_details_respect_owner_and_explicit_top(self):
+        data = fixture()
+        data["gpu_processes"][0]["user"] = "other-owner"
+        args = arguments(full=True, sections=["gpu"], user="demo-user", top=1, auto_top=False)
+        _, text = render(app.full_process_details(data, args))
+        self.assertIn("PID 1002", text)
+        self.assertNotIn("PID 1001", text)
+        self.assertNotIn("PID 1003", text)
+
+    def test_full_cli_collects_paths_and_arguments_before_printing(self):
+        for sections in (["gpu"], []):
+            with self.subTest(sections=sections):
+                data = fixture()
+                for row in data["processes"] + data["gpu_processes"]:
+                    for key in ("exe", "cmdline", "status", "threads"):
+                        row.pop(key, None)
+
+                class Process:
+                    def __init__(self, pid):
+                        self.pid = pid
+
+                    def oneshot(self):
+                        return nullcontext()
+
+                    def as_dict(self, attrs, ad_value=None):
+                        info = dict(create_time=100, status="running", num_threads=12,
+                                    exe=f"/opt/bin/EXECUTABLE_{self.pid}",
+                                    cmdline=["worker", "--model", "model with spaces.gguf", f"ARGUMENT_TAIL_{self.pid}"])
+                        return {name: info[name] for name in attrs}
+
+                class Sampler:
+                    enrich_processes = app.Sampler.enrich_processes
+
+                    def __init__(self, specs):
+                        self.gpu = SimpleNamespace(close=lambda: None)
+                        self.process_details = {}
+
+                    def sample(self, interval):
+                        return data
+
+                output = io.StringIO()
+                console = Console(width=80, file=output, color_system=None)
+                with patch.object(app, "Sampler", Sampler), patch.object(app, "hardware", return_value=data["system"]), \
+                     patch.object(app, "Console", return_value=console), patch.object(app.psutil, "Process", Process), \
+                     patch.object(sys, "argv", ["sysinfo", *sections, "--full", "--no-cache", "--no-bars"]):
+                    app.main()
+                text = output.getvalue()
+                self.assertIn("EXECUTABLE_1001", text)
+                self.assertIn("ARGUMENT_TAIL_1001", text)
+                self.assertIn("'model with spaces.gguf'", text)
+                self.assertNotIn("\x1b", text)
+
+
+class OwnerColorTests(unittest.TestCase):
+    def test_distinct_owner_colors_are_consistent_across_views_and_filters(self):
+        data = fixture()
+        users = ("alice", "bob", "carol")
+        for i, row in enumerate(data["processes"]):
+            row["user"] = users[i % len(users)]
+        by_pid = {row["pid"]: row["user"] for row in data["processes"]}
+        for row in data["gpu_processes"]:
+            row["user"] = by_pid[row["pid"]]
+        app.prepare_user_colors(data)
+        console = Console(width=120, file=io.StringIO(), color_system="256")
+        expected = {user: console.get_style(app.user_style(user)).color for user in users}
+        self.assertEqual(len(set(expected.values())), len(users))
+        for sections in (["cpu", "ram", "gpu"], ["gpu"], ["users"]):
+            for full in (False, True):
+                args = arguments(sections=sections, full=full)
+                lines = console.render_lines(app.view(data, args, console), console.options, pad=False)
+                for user in users:
+                    matches = [segment.style.color for line in lines for segment in line
+                               if user in segment.text and segment.style is not None]
+                    self.assertTrue(matches, (sections, full, user))
+                    self.assertTrue(all(color == expected[user] for color in matches))
+        args = arguments(sections=["gpu"], full=True, user="alice")
+        lines = console.render_lines(app.view(data, args, console), console.options)
+        matches = [segment.style.color for line in lines for segment in line
+                   if "alice" in segment.text and segment.style is not None]
+        self.assertTrue(all(color == expected["alice"] for color in matches))
+        self.assertEqual(console.get_style(app.user_style("alice")).color, expected["alice"])
+
+    def test_collision_resolution_and_colorless_output(self):
+        styles = {app.user_style(f"color-owner-{i}") for i in range(200)}
+        self.assertEqual(len(styles), 200)
+        data = fixture()
+        args = arguments(full=True, sections=["gpu"], plain=True)
+        output = io.StringIO()
+        console = Console(width=80, file=output, color_system=None)
+        console.print(app.view(data, args, console))
+        self.assertNotIn("\x1b", output.getvalue())
+        self.assertIn("demo-user", output.getvalue())
+
+
 class TerminalInteractionTests(unittest.TestCase):
     def test_scroll_switch_resize_and_terminal_restore(self):
         master, slave = os.openpty()

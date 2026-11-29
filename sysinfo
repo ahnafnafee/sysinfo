@@ -10,6 +10,7 @@ import argparse
 from collections import deque
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 import math
@@ -51,6 +52,15 @@ except ImportError as exc:
 MIB = 1024 ** 2
 SECTIONS = ("system", "cpu", "ram", "gpu", "storage", "network", "users")
 ALIASES = {"memory": "ram", "disk": "storage", "disks": "storage", "net": "network", "user": "users"}
+_USER_LEVELS = (0, 95, 135, 175, 215, 255)
+_USER_PALETTE = []
+for _index in range(16, 232):
+    _cube = _index - 16
+    _rgb = tuple(_USER_LEVELS[level] for level in (_cube // 36, _cube // 6 % 6, _cube % 6))
+    if max(_rgb) >= 175 and max(_rgb) - min(_rgb) >= 55 and sum(c * w for c, w in zip(_rgb, (0.2126, 0.7152, 0.0722))) >= 90:
+        _USER_PALETTE.append((_index, _rgb))
+_USER_STYLES = {}
+_USER_RGB_USED = set()
 
 
 def run(argv, timeout=5):
@@ -438,16 +448,14 @@ class Sampler:
                 "filesystems": filesystems, "network": interfaces, "notes": list(dict.fromkeys(notes))}
 
     def enrich_processes(self, data, args):
-        """Fetch wide-row details only for live leaders; reuse them on redraws."""
+        """Fetch displayed leaders' details; reuse them on live redraws."""
         selected = selected_processes(data, args)
         targets = {}
-        for section in ("cpu", "ram"):
-            if section in args.sections:
-                for process in leaders(selected, section + "_percent", args.top):
-                    targets[process["pid"]] = process
-        gpu_rows = [p for p in data["gpu_processes"] if args.user is None or p["user"] == args.user]
+        for section in process_sections(args):
+            for process in leaders(selected, section + "_percent", args.top):
+                targets[process["pid"]] = process
+        gpu_rows, visible = gpu_process_selection(data, args)
         if "gpu" in args.sections:
-            visible = gpu_rows if args.full and args.auto_top else sorted(gpu_rows, key=lambda p: -(p["vram_bytes"] or 0))[:args.top]
             for process in visible:
                 targets.setdefault(process["pid"], process)
         now = time.monotonic()
@@ -556,6 +564,45 @@ def process_text(value):
     if value is None:
         return literal(None)
     return literal("".join(f"\\x{ord(char):02x}" if ord(char) < 32 or ord(char) == 127 else char for char in str(value)))
+
+
+def user_style(user):
+    """Readable, distinct owner colors, with stable hashes and collision checks."""
+    user = user or "?"
+    if user == "?":
+        return "dim"
+    if user not in _USER_STYLES:
+        seed = int.from_bytes(hashlib.blake2b(user.encode("utf-8", errors="surrogatepass"), digest_size=8).digest(), "big")
+        for probe in range(len(_USER_PALETTE)):
+            index, rgb = _USER_PALETTE[(seed + probe) % len(_USER_PALETTE)]
+            if rgb not in _USER_RGB_USED:
+                style = f"bold color({index})"
+                break
+        else:
+            # More active users than the readable indexed palette: use distinct
+            # pastel RGB colors on terminals that support true color.
+            while True:
+                rgb = tuple(128 + ((seed >> shift) & 127) for shift in (16, 8, 0))
+                if rgb not in _USER_RGB_USED:
+                    style = "bold #" + "".join(f"{channel:02x}" for channel in rgb)
+                    break
+                seed += 0x9e3779b9
+        _USER_STYLES[user] = style
+        _USER_RGB_USED.add(rgb)
+    return _USER_STYLES[user]
+
+
+def user_text(user):
+    text = process_text(user or "?")
+    text.stylize(user_style(user))
+    return text
+
+
+def prepare_user_colors(data):
+    # Register every sampled owner before applying display/user filters.
+    users = {p.get("user") or "?" for p in data["processes"] + data["gpu_processes"]}
+    for user in sorted(users):
+        user_style(user)
 
 
 def command_text(process):
@@ -714,7 +761,9 @@ class ProcessViewport:
             status.append("> " if self.args.plain else "▶ ", style="cyan" if offset < maximum else "dim")
             status.append(f"{offset}/{maximum}", style="cyan" if focused else "dim")
         heading = process_text(("> " if self.args.plain else "▶ ") if focused else "  ")
-        heading.append(self.title, style="bold cyan" if focused else "cyan")
+        title = self.title.copy() if isinstance(self.title, Text) else process_text(self.title)
+        title.style = "bold cyan" if focused else "cyan"
+        heading.append_text(title)
         heading.truncate(max(0, width - status.cell_len), overflow="ellipsis")
         heading.append(" " * max(0, width - status.cell_len - heading.cell_len))
         heading.append_text(status)
@@ -770,6 +819,14 @@ def header(data, args, compact=False):
     return Panel(t, title="[bold cyan]SYSTEM CONFIGURATION & USAGE", border_style="cyan", box=box.ASCII if args.plain else box.ROUNDED)
 
 
+def gpu_process_selection(data, args, limit=None):
+    rows = [p for p in data["gpu_processes"] if args.user is None or p["user"] == args.user]
+    if limit is None and (not args.full or not args.auto_top):
+        limit = args.top
+    visible = rows if limit is None else sorted(rows, key=lambda p: (-(p["vram_bytes"] or 0), p["gpu_index"]))[:limit]
+    return rows, visible
+
+
 def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=None):
     devices = data["gpus"]
     if not devices:
@@ -794,13 +851,13 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=
             row += [literal(f"{g['temperature_c']:.0f}°C" if g["temperature_c"] is not None else None),
                     literal(f"{g['power_watts']:.0f} W" if g["power_watts"] is not None else None)]
         t.add_row(*row)
-    rows = [p for p in data["gpu_processes"] if args.user is None or p["user"] == args.user]
-    if limit is None and (not args.full or not args.auto_top):
-        limit = args.top
-    visible = rows if limit is None else sorted(rows, key=lambda p: (-(p["vram_bytes"] or 0), p["gpu_index"]))[:limit]
-    title = "GPU processes" + (f" · owner: {args.user}" if args.user else "")
+    rows, visible = gpu_process_selection(data, args, limit)
+    title = Text("GPU processes", style="bold cyan")
+    if args.user:
+        title.append(" · owner: ")
+        title.append_text(user_text(args.user))
     if len(visible) < len(rows):
-        title += f" · showing {len(visible)}/{len(rows)} by VRAM"
+        title.append(f" · showing {len(visible)}/{len(rows)} by VRAM")
     cols = [("GPU", False), ("PID", True), ("Owner", False), ("GPU%", True),
             ("VRAM", True), ("VRAM%", True), ("Process", False)]
     wide = compact and scroll is not None
@@ -809,7 +866,7 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=
                  ("State", False), ("Threads", True), ("Executable", False), ("Command line", False)]
     cells = []
     for p in visible:
-        row = [literal(p["gpu_index"]), literal(p["pid"]), process_text(p["user"] or "?"),
+        row = [literal(p["gpu_index"]), literal(p["pid"]), user_text(p["user"]),
                        table_percent(p["gpu_percent"], args, compact, terminal_width), literal(size(p["vram_bytes"])),
                        table_percent(p["vram_percent"], args, compact, terminal_width), process_text(Path(p["command"]).name)]
         if wide:
@@ -824,22 +881,57 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=
         for row in cells:
             ptable.add_row(*row)
     parts = [t, ptable if rows else literal("No GPU processes reported for this selection.", "dim")]
-    if args.full and not compact and visible:
-        paths = Table.grid(padding=(0, 2))
-        paths.add_column(style="bold cyan", no_wrap=True)
-        paths.add_column(overflow="fold")
-        paths.add_row("PID / type", literal("Executable paths · C = compute, G = graphics", "bold"))
-        seen = set()
-        for p in visible:
-            if p["pid"] not in seen:
-                paths.add_row(f"{p['pid']} / {p['type']}", literal(p["command"]))
-                seen.add(p["pid"])
-        parts.append(paths)
     return parts
 
 
 def leaders(processes, key, n):
     return sorted(processes, key=lambda p: (-(p.get(key) or 0), -(p.get("ram_bytes") or 0), p["pid"]))[:n]
+
+
+def process_sections(args):
+    keys = [key for key in ("cpu", "ram") if key in args.sections]
+    return [args.sort] if args.sort != "both" and args.sort in keys else keys
+
+
+def full_process_details(data, args, limits=None):
+    """Full-width snapshot blocks; paths and arguments wrap without truncation."""
+    limits = limits or {}
+    selected = {}
+    allocations = {}
+    if "gpu" in args.sections:
+        _, gpu_rows = gpu_process_selection(data, args, limits.get("gpu"))
+        for process in gpu_rows:
+            selected.setdefault(process["pid"], process)
+            allocations.setdefault(process["pid"], []).append(process)
+    processes = selected_processes(data, args)
+    count = limits.get("processes", args.top)
+    for section in process_sections(args):
+        for process in leaders(processes, section + "_percent", count):
+            selected.setdefault(process["pid"], process)
+    if not selected:
+        return None
+    panels = []
+    for pid, process in selected.items():
+        executable = process.get("exe")
+        if not executable:
+            executable = next((row["command"] for row in allocations.get(pid, []) if "/" in row["command"]), None)
+        fields = Table.grid(expand=True, padding=(0, 1))
+        fields.add_column(style="bold cyan", width=10, no_wrap=True)
+        fields.add_column(ratio=1, no_wrap=False, overflow="fold")
+        rows = [("Executable", process_text(executable)), ("Command", command_text(process))]
+        if pid in allocations:
+            kinds = {"C": "compute", "G": "graphics", "C/G": "compute + graphics"}
+            devices = [f"{row['gpu_index']} ({kinds.get(row['type'], row['type'])})" for row in allocations[pid]]
+            rows.append(("GPUs", process_text(", ".join(devices))))
+        for name, value in rows:
+            value.no_wrap = False
+            value.overflow = "fold"
+            fields.add_row(name, value)
+        name = process.get("name") or Path(process.get("command") or executable or "unknown").name
+        title = Text.assemble(process_text(f"PID {pid} · "), user_text(process.get("user")), process_text(f" · {name}"))
+        panels.append(Panel(fields, title=title, title_align="left", expand=True,
+                            border_style=user_style(process.get("user")), padding=(0, 1), box=box.ASCII if args.plain else box.ROUNDED))
+    return Group(literal("Process commands & executable paths", "bold cyan"), *panels)
 
 
 def process_table(rows, title, args, compact=False, terminal_width=80, scroll=None):
@@ -851,7 +943,7 @@ def process_table(rows, title, args, compact=False, terminal_width=80, scroll=No
     cells = []
     for p in rows:
         cpu = p["cpu_core_percent"] if args.cpu_per_core else p["cpu_percent"]
-        row = [literal(p["pid"]), process_text(p["user"]), percent(cpu) if args.cpu_per_core else table_percent(cpu, args, compact, terminal_width),
+        row = [literal(p["pid"]), user_text(p["user"]), percent(cpu) if args.cpu_per_core else table_percent(cpu, args, compact, terminal_width),
                   table_percent(p["ram_percent"], args, compact, terminal_width),
                   literal(size(p["ram_bytes"])), process_text(p["name"])]
         if wide:
@@ -925,8 +1017,8 @@ class LiveHistory:
 def graph_metrics(data, args):
     """Use capacity percentages, and bytes/sec for rate metrics."""
     metrics = []
-    def add(label, key, style="cyan", is_percent=True, detail=""):
-        metrics.append({"label": label, "key": key, "style": style, "percent": is_percent, "detail": detail})
+    def add(label, key, style="cyan", is_percent=True, detail="", user=None):
+        metrics.append({"label": label, "key": key, "style": style, "percent": is_percent, "detail": detail, "user": user})
     if "cpu" in args.sections or args.sections == ["system"]:
         s = data["system"]
         add("CPU total", "cpu", "cyan", detail=f"{s['physical_cores']} cores / {s['logical_cpus']} threads")
@@ -949,7 +1041,7 @@ def graph_metrics(data, args):
                                   ("vram_percent", "VRAM", "green")):
             if owners and (key != "vram_percent" or data["gpus"]):
                 leader = max(owners, key=lambda u: u[key] or 0)
-                add(f"{leader['user']} {label}", ("user", leader["user"], key), style)
+                add(f"{leader['user']} {label}", ("user", leader["user"], key), style, user=leader["user"])
     if "storage" in args.sections:
         for f in sorted(data["filesystems"], key=lambda f: -f["percent"])[:4 if args.full else 2]:
             add(f["mount"] + " used", ("storage", f["mount"]), "yellow")
@@ -1000,6 +1092,14 @@ def history_plot(values, width, scale, style, plain=False, height=4, is_percent=
     return out
 
 
+def graph_label(metric):
+    label = process_text(metric["label"])
+    label.stylize("bold " + metric["style"])
+    if metric.get("user"):
+        label.stylize(user_style(metric["user"]), 0, len(metric["user"]))
+    return label
+
+
 def history_view(data, args, console, history, expanded=False):
     metrics = graph_metrics(data, args)
     if not metrics:
@@ -1026,7 +1126,7 @@ def history_view(data, args, console, history, expanded=False):
             current = values[-1] if values else None
             scale = 100 if m["percent"] else max([v for v in values if v is not None] or [1]) or 1
             now = gauge(current, args) if m["percent"] else literal(size(current) + "/s")
-            t.add_row(literal(m["label"], m["style"]), sparkline(values, width, scale, m["style"], args.plain), now)
+            t.add_row(graph_label(m), sparkline(values, width, scale, m["style"], args.plain), now)
         return Group(title, t)
     panels = []
     for m in metrics:
@@ -1039,7 +1139,7 @@ def history_view(data, args, console, history, expanded=False):
         body.add_column(justify="right", no_wrap=True, width=16 if m["percent"] and args.bars else 12)
         body.add_row(literal(caption, "dim"), gauge(current, args) if m["percent"] else literal(size(current) + "/s"))
         panels.append(Panel(Group(body, history_plot(values, width, scale, m["style"], args.plain, is_percent=m["percent"])),
-                            title=literal(m["label"], "bold " + m["style"]), title_align="left",
+                            title=graph_label(m), title_align="left",
                             border_style=m["style"], box=box.ASCII if args.plain else box.ROUNDED, padding=(0, 1)))
     grid = Table.grid(expand=True, padding=(0, 2))
     for _ in range(columns):
@@ -1059,7 +1159,7 @@ def users_table(data, args, compact=False, limit=None, terminal_width=80):
               ("CPU%", True), ("RAM%", True), ("RSS sum", True), ("GPU VRAM", True), ("VRAM%", True)], args, compact)
     for u in rows:
         cpu = percent(u["cpu_core_percent"]) if args.cpu_per_core else table_percent(u["cpu_percent"], args, compact, terminal_width)
-        t.add_row(literal(u["user"]), literal(u["processes"]), cpu,
+        t.add_row(user_text(u["user"]), literal(u["processes"]), cpu,
                   table_percent(u["ram_percent"], args, compact, terminal_width), literal(size(u["ram_bytes"])), literal(size(u["vram_bytes"])),
                   table_percent(u["vram_percent"], args, compact, terminal_width))
     return t
@@ -1082,7 +1182,7 @@ def gpu_owners_table(data, args, compact=False, terminal_width=80):
     totals = {g["index"]: g["vram_total_bytes"] for g in data["gpus"]}
     for (index, user), u in sorted(owners.items(), key=lambda item: (item[0][0], -item[1]["vram_bytes"])):
         total = totals.get(index)
-        t.add_row(literal(index), literal(user), literal(len(u["pids"])), percent(u["sm_sum"] if u["sm_known"] else None),
+        t.add_row(literal(index), user_text(user), literal(len(u["pids"])), percent(u["sm_sum"] if u["sm_known"] else None),
                   literal(size(u["vram_bytes"])), table_percent(100 * u["vram_bytes"] / total if total else None, args, compact, terminal_width))
     return t
 
@@ -1113,9 +1213,7 @@ def resource_summary(data, args, compact=False):
 def process_views(data, args, console, compact=False, limit=None, scroll=None):
     processes = selected_processes(data, args)
     count = args.top if limit is None else limit
-    keys = [k for k in ("cpu", "ram") if k in args.sections]
-    if args.sort != "both" and args.sort in keys:
-        keys = [args.sort]
+    keys = process_sections(args)
     if len(keys) == 2 and (not args.full or compact):
         cpu_count, ram_count = (count + 1) // 2, count // 2
         selected = {p["pid"]: p for p in leaders(processes, "cpu_percent", cpu_count)}
@@ -1202,6 +1300,7 @@ def notes(data, args):
 
 
 def view(data, args, console, compact=False, limits=None, history=None, expanded_graphs=False, scroll=None):
+    prepare_user_colors(data)
     limits = limits or {}
     parts = []
     if compact:
@@ -1217,6 +1316,10 @@ def view(data, args, console, compact=False, limits=None, history=None, expanded
         parts.extend(gpu_tables(data, args, compact, limits.get("gpu"), console.width, scroll))
     if "cpu" in args.sections or "ram" in args.sections:
         parts.extend(process_views(data, args, console, compact, limits.get("processes"), scroll))
+    if args.full and not compact:
+        details = full_process_details(data, args, limits)
+        if details is not None:
+            parts.append(details)
     if "users" in args.sections:
         parts.append(users_table(data, args, compact, limits.get("users"), console.width))
         if args.full and not compact and data["gpu_processes"]:
@@ -1381,7 +1484,7 @@ def main():
   sysinfo                         Short hardware and usage overview (default)
   sysinfo --full                   Detailed inventory, paths, and user totals
   sysinfo gpu                     GPU utilization, VRAM, and process owners
-  sysinfo gpu --full               Every GPU process and its executable path
+  sysinfo gpu --full               GPU processes, executable paths, and full arguments
   sysinfo cpu,ram                  Select multiple sections, separated by commas
   sysinfo users --full             Usage per user, plus allocations per GPU/user
   sysinfo storage,network --full   Detailed disks, filesystems, and network
@@ -1397,6 +1500,9 @@ def main():
 Sections: system, cpu, ram, gpu, storage, network, users, overview, all.
 You can also use spaces: sysinfo cpu ram gpu. --short is the default.
 --full shows hardware detail, more leaders, all GPU allocations and all users.
+Full terminal snapshots include executable paths and complete command arguments for
+displayed processes, word-wrapped to the current terminal width.
+Owner names have distinct, consistent colors across process, user, and GPU views.
 Snapshots show colored percentage bars in summaries and process/user tables.
 Bars adapt to terminal width; --no-bars keeps numeric percentages only.
 
@@ -1474,6 +1580,8 @@ JSON includes the complete snapshot regardless of the selected display sections.
     sampler = Sampler(specs)
     try:
         data = sampler.sample(interval)
+        if args.full and not args.json:
+            sampler.enrich_processes(data, args)
         cache.save("snapshot", data, force=True)
         if args.json:
             data["users"] = user_totals(data, args, filtered=False)

@@ -30,7 +30,7 @@ Python packages alone. The default install needs `~/.local/bin` on `PATH`.
 ```bash
 sysinfo                           # short system, CPU, RAM, GPU, storage overview
 sysinfo --full                    # detailed inventory, network, and users too
-sysinfo gpu --full                # devices, GPU processes, owners, and paths
+sysinfo gpu --full                # devices, owners, executable paths, full arguments
 sysinfo cpu,ram                   # comma-separated sections (spaces also work)
 sysinfo users --full              # totals per owner and per GPU/owner
 sysinfo storage,network --full
@@ -41,6 +41,20 @@ sysinfo --json                    # complete machine snapshot for other tools
 Sections are `system`, `cpu`, `ram`, `gpu`, `storage`, `network`, and `users`;
 `overview` and `all` expand to groups. `--short` is the default. `--top N`
 controls process rows and `--sort cpu|ram|both` chooses leaders.
+
+`--full` terminal snapshots include each displayed process's executable path and full
+command line, with shell quoting that preserves argument boundaries. Details
+use the available terminal width and word-wrap long arguments and paths;
+wider terminals fit more text on each line. They have no live-table column
+length limit. A PID appearing in several tables gets one details block, with
+its GPU allocations included. Protected or exited processes show unavailable
+fields. `--top` and `--user` also apply to these details.
+
+Each known owner has a distinct color, used consistently in CPU/RAM and GPU
+process tables, user totals, user graph labels, and command details. Colors are
+assigned from usernames with collision checks and stay fixed during a run;
+the full owner list is registered before applying view or user filters.
+`--plain`, `--no-color`, and `NO_COLOR` disable color as usual.
 
 Percentages include numeric values and bars that adapt to terminal width.
 `--no-bars` keeps just the numbers; `--plain` uses ASCII without color, and
