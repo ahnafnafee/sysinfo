@@ -936,7 +936,9 @@ def header(data, args, compact=False):
     t.add_row("Uptime / load", literal(f"{duration(data['uptime_seconds'])} · {load_average_text(data)}"))
     if "cpu" in args.sections or args.full:
         t.add_row("CPU", literal(s["cpu_model"]))
-    topology = f"{s['sockets']} sockets · {s['physical_cores']} cores · {s['logical_cpus']} threads · {s['numa_nodes']} NUMA nodes"
+    nodes = s.get("numa_nodes")
+    numa = f"{nodes} NUMA nodes" if number(nodes) is not None else "NUMA: not reported"
+    topology = f"{s['sockets']} sockets · {s['physical_cores']} cores · {s['logical_cpus']} threads · {numa}"
     if s["cpu_max_mhz"]:
         topology += f" · max {s['cpu_max_mhz'] / 1000:.2f} GHz"
     if "cpu" in args.sections or args.full:
