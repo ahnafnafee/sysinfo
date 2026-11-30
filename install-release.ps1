@@ -76,13 +76,24 @@ try {
         $stagedRuntime = Join-Path $bin ("runtime-stage-" + [Guid]::NewGuid())
         try {
             Copy-Item -LiteralPath $runtime -Destination $stagedRuntime -Recurse
-            try {
-                [IO.Directory]::Move($stagedRuntime, $installedRuntime)
-            } catch [IO.IOException] {
-                if (!(Test-Path -LiteralPath $installedRuntime -PathType Container)) { throw }
+            $retryDelay = 100
+            for ($attempt = 0; ; $attempt++) {
+                try {
+                    [IO.Directory]::Move($stagedRuntime, $installedRuntime)
+                    break
+                } catch [IO.IOException], [UnauthorizedAccessException] {
+                    if ([IO.Directory]::Exists($installedRuntime)) { break }
+                    # Open handles can cause access denied, sharing, or lock violations.
+                    $win32Error = $_.Exception.HResult -band 0xffff
+                    if ($attempt -ge 6 -or $win32Error -notin 5, 32, 33) { throw }
+                    Start-Sleep -Milliseconds $retryDelay
+                    $retryDelay *= 2
+                }
             }
         } finally {
-            if (Test-Path -LiteralPath $stagedRuntime) { Remove-Item -LiteralPath $stagedRuntime -Recurse -Force }
+            if (Test-Path -LiteralPath $stagedRuntime) {
+                Remove-Item -LiteralPath $stagedRuntime -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     Copy-Item -LiteralPath $binary -Destination $pending
