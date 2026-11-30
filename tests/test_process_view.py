@@ -25,7 +25,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "sysinfo"
 sys.path.insert(0, str(SOURCE.parent))
 app = ModuleType("sysinfo")
 app.__file__ = str(SOURCE)
-exec(compile(SOURCE.read_text(), str(SOURCE), "exec"), app.__dict__)
+exec(compile(SOURCE.read_text(encoding="utf-8"), str(SOURCE), "exec"), app.__dict__)
 
 
 def arguments(**overrides):
@@ -419,13 +419,13 @@ print('SAMPLES=' + str(Sampler.instances[0].samples), flush=True)
         child = subprocess.Popen([sys.executable, "-c", child_code], stdin=slave, stdout=slave, stderr=slave,
                                  env=environment, start_new_session=True)
 
-        def drain(timeout=2):
+        def drain(timeout=2, wait_for_exit=False):
             end = time.monotonic() + timeout
             output = bytearray()
             while time.monotonic() < end:
                 ready, _, _ = select.select([master], [], [], 0.15)
                 if not ready:
-                    if output:
+                    if child.poll() is not None or (output and not wait_for_exit):
                         break
                     continue
                 try:
@@ -458,9 +458,10 @@ print('SAMPLES=' + str(Sampler.instances[0].samples), flush=True)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
             self.assertIn("Home/End", drain())
             os.write(master, b"q")
+            final = drain(timeout=5, wait_for_exit=True)
             child.wait(timeout=3)
             self.assertEqual(child.returncode, 0)
-            self.assertIn("SAMPLES=1", drain(timeout=0.3))
+            self.assertIn("SAMPLES=1", final)
             self.assertEqual(termios.tcgetattr(slave), original)
         finally:
             if child.poll() is None:

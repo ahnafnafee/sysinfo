@@ -749,7 +749,7 @@ class PosixKeys:
 
     def __exit__(self, *exc):
         if self.settings is not None:
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.settings)
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, self.settings)
 
     def poll(self, timeout):
         if self.settings is None:

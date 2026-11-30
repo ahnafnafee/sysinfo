@@ -101,7 +101,7 @@ Graphs refresh every second by default and retain 60 samples. Set the interval w
 | **macOS** | IOKit accelerator statistics and Metal clients | Activity and dedicated or shared GPU memory where exposed | GPU activity for visible Metal clients with consecutive samples |
 | **Windows** | WDDM performance counters and DXGI | Busiest-engine activity, dedicated VRAM, shared GPU RAM, and NVIDIA temperature and power on identifiable adapters | Engine activity, dedicated VRAM, and shared GPU RAM |
 
-GPU data depends on the driver and permissions. Linux lists other GPU hardware in inventory. macOS does not expose per-process GPU memory through this collector. GPU temperature and power are shown where the backend reports them. Unavailable readings display as `—`.
+GPU data depends on the driver and permissions. Linux lists other GPU hardware in inventory. Per-process GPU memory is unavailable through the macOS collector. GPU temperature and power are shown where the backend reports them. Unavailable readings display as `—`.
 
 <details>
 <summary><strong>Metric definitions and caching</strong></summary>
@@ -122,4 +122,4 @@ python -m unittest discover -s tests -v
 python sysinfo --no-cache --json
 ```
 
-GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Windows. Collector tests use fixtures for GPU readings so the runners do not need a physical GPU.
+GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Windows. GPU collector tests use hardware-independent fixtures.
