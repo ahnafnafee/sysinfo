@@ -12,9 +12,9 @@ from tempfile import TemporaryDirectory
 
 
 INITIAL_VERSION = (0, 1, 0)
-LINUX_INSTALLER = "install-sysinfo.sh"
+UNIX_INSTALLER = "install-sysinfo.sh"
 WINDOWS_INSTALLER = "install-sysinfo.ps1"
-INSTALLER_SOURCES = {LINUX_INSTALLER: "install-release.sh", WINDOWS_INSTALLER: "install-release.ps1"}
+INSTALLER_SOURCES = {UNIX_INSTALLER: "install-release.sh", WINDOWS_INSTALLER: "install-release.ps1"}
 TARGET_RUNNERS = {
     ("linux", "x64"): "ubuntu-22.04",
     ("linux", "arm64"): "ubuntu-22.04-arm",
@@ -169,8 +169,8 @@ def release_notes(tag, previous_tag, repository_url, commits):
         links = [f"[{arch}]({download}/{archive_name(tag, os_name, arch)})" for arch in ("x64", "arm64")]
         lines.append(f"| {platform_name} | {' | '.join(links)} |")
     repo = repository_url.removeprefix(os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/")
-    lines.extend(("", "## Install from the terminal", "", "On Linux:", "",
-                  "```sh", f"curl -fsSL {download}/{LINUX_INSTALLER} | sh", "```",
+    lines.extend(("", "## Install from the terminal", "", "On Linux and macOS:", "",
+                  "```sh", f"curl -fsSL {download}/{UNIX_INSTALLER} | sh", "```",
                   "", "On Windows, run in PowerShell:", "",
                   "```powershell",
                   f"& ([scriptblock]::Create((irm '{download}/{WINDOWS_INSTALLER}')))",

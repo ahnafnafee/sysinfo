@@ -38,12 +38,16 @@ main() {
         esac
     done
 
-    [ "$(uname -s)" = Linux ] || fail 'this installer requires Linux'
+    case "$(uname -s)" in
+        Linux) platform=linux ;;
+        Darwin) platform=macos ;;
+        *) fail 'this installer requires Linux or macOS' ;;
+    esac
     machine=$(uname -m)
     case "$machine" in
         x86_64|amd64) arch=x64 ;;
         aarch64|arm64) arch=arm64 ;;
-        *) fail "unsupported Linux architecture: $machine" ;;
+        *) fail "unsupported $platform architecture: $machine" ;;
     esac
 
     if [ -z "$version" ]; then
@@ -59,7 +63,7 @@ main() {
     fi
     case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
 
-    package="sysinfo-$version-linux-$arch"
+    package="sysinfo-$version-$platform-$arch"
     archive="$package.tar.gz"
     stage=$(mktemp -d "${TMPDIR:-/tmp}/sysinfo-install.XXXXXXXX")
     pending=
@@ -71,23 +75,30 @@ main() {
         fail "missing or invalid checksum for $archive"
     fi
     curl -fsSL --retry 3 "$releases/download/$version/$archive" -o "$stage/$archive"
-    if ! printf '%s  %s\n' "$expected" "$archive" | (cd "$stage" && sha256sum -c -); then
+    if ! printf '%s  %s\n' "$expected" "$archive" | (
+        cd "$stage"
+        if [ "$platform" = macos ]; then shasum -a 256 -c -; else sha256sum -c -; fi
+    ); then
         fail "the archive checksum did not match the GitHub release"
     fi
 
     tar -xzf "$stage/$archive" -C "$stage" --no-same-owner
     extracted="$stage/$package"
     if ! installed_version=$("$extracted/sysinfo" --version) || [ "$installed_version" != "sysinfo $version" ]; then
-        fail "the executable failed its version check (Linux builds require glibc 2.35 or later)"
+        if [ "$platform" = linux ]; then
+            fail 'the executable failed its version check (Linux builds require glibc 2.35 or later)'
+        fi
+        fail 'the executable failed its version check'
     fi
 
     share="$prefix/share/sysinfo"
+    [ ! -d "$prefix/bin/sysinfo" ] || fail "$prefix/bin/sysinfo is a directory"
     install -d "$prefix/bin" "$share/third-party-licenses"
     install -m 0644 "$extracted/LICENSE" "$share/LICENSE"
     cp -R "$extracted/third-party-licenses/." "$share/third-party-licenses/"
     pending=$(mktemp "$prefix/bin/.sysinfo.XXXXXXXX")
     install -m 0755 "$extracted/sysinfo" "$pending"
-    mv -fT -- "$pending" "$prefix/bin/sysinfo"
+    mv -f -- "$pending" "$prefix/bin/sysinfo"
     pending=
     printf 'Installed sysinfo %s to %s\n' "$version" "$prefix/bin/sysinfo"
     case ":${PATH:-}:" in

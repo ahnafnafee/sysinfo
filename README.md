@@ -36,14 +36,22 @@
 
 ## Install
 
-### Linux with sh
+### Linux and macOS with sh
 
 ```sh
 curl -fsSL https://github.com/ahnafnafee/sysinfo/releases/latest/download/install-sysinfo.sh | sh
 ~/.local/bin/sysinfo --live
 ```
 
-The installer selects the native archive, verifies its SHA-256 checksum, and installs to `~/.local/bin`. Run it again to upgrade. Use `sh -s -- --prefix DIRECTORY` in the pipeline to choose a different install location.
+The same command works on Linux and macOS, including Apple Silicon and Intel Macs. The installer selects the native x64 or ARM64 archive, verifies its SHA-256 checksum, and installs to `~/.local/bin`. Python and dependencies are bundled; Homebrew is optional. Run the command again to upgrade.
+
+To run `sysinfo` by name, add `~/.local/bin` to your shell profile (for example, `~/.zshrc` on macOS):
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Use `sh -s -- --prefix DIRECTORY` in the install pipeline to choose a different install location.
 
 ### Windows with PowerShell
 
@@ -54,7 +62,7 @@ sysinfo --live
 
 This runs the installer from the latest immutable release. It selects the native Windows archive, checks its SHA-256 digest against GitHub’s release metadata, and installs under `%LOCALAPPDATA%\sysinfo` with `sysinfo` on your user `PATH`. Run it again to upgrade.
 
-### macOS with Homebrew
+### macOS with Homebrew (alternative)
 
 ```bash
 brew install ahnafnafee/sysinfo/sysinfo

@@ -67,6 +67,7 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("gh release verify v0.1.3 --repo ahnafnafee/sysinfo", notes)
         self.assertIn(f"{repo}/releases/download/v0.1.3/install-sysinfo.ps1", notes)
         self.assertIn(f"curl -fsSL {repo}/releases/download/v0.1.3/install-sysinfo.sh | sh", notes)
+        self.assertIn("On Linux and macOS:", notes)
         self.assertIn("brew install ahnafnafee/sysinfo/sysinfo", notes)
         self.assertIn(f"{repo}/compare/v0.1.2...v0.1.3", notes)
 
