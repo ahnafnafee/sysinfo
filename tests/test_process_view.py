@@ -75,7 +75,7 @@ def fixture():
 
 
 def render(view, width=80, height=24):
-    console = Console(width=width, height=height, color_system=None, file=io.StringIO())
+    console = Console(width=width, height=height, color_system=None, legacy_windows=False, file=io.StringIO())
     lines = console.render_lines(view, console.options, pad=False)
     return lines, "\n".join("".join(segment.text for segment in line) for line in lines)
 
@@ -462,7 +462,13 @@ print('SAMPLES=' + str(Sampler.instances[0].samples), flush=True)
             child.wait(timeout=3)
             self.assertEqual(child.returncode, 0)
             self.assertIn("SAMPLES=1", final)
-            self.assertEqual(termios.tcgetattr(slave), original)
+            restored = termios.tcgetattr(slave)
+            if sys.platform == "darwin":
+                # Darwin marks pending input for reprocessing on return to canonical mode.
+                pending = getattr(termios, "PENDIN", 0x20000000)
+                restored[3] &= ~pending
+                original[3] &= ~pending
+            self.assertEqual(restored, original)
         finally:
             if child.poll() is None:
                 child.kill()
