@@ -7,6 +7,7 @@
     <a href="#install"><img alt="Linux" src="https://img.shields.io/badge/Linux-FCC624?style=flat-square&logo=linux&logoColor=242424"></a>
     <a href="#install"><img alt="macOS" src="https://img.shields.io/badge/macOS-292930?style=flat-square&logo=apple&logoColor=white"></a>
     <a href="#install"><img alt="Windows" src="https://img.shields.io/badge/Windows-0078D4?style=flat-square"></a>
+    <a href="LICENSE"><img alt="License: AGPL v3" src="https://img.shields.io/badge/License-AGPL--3.0-5549b7?style=flat-square"></a>
     <a href="https://github.com/ahnafnafee/sysinfo/actions/workflows/verify.yml"><img alt="Verify workflow" src="https://github.com/ahnafnafee/sysinfo/actions/workflows/verify.yml/badge.svg"></a>
   </p>
   <p>
@@ -123,3 +124,7 @@ python sysinfo --no-cache --json
 ```
 
 GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Windows. GPU collector tests use hardware-independent fixtures.
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (\`AGPL-3.0-only\`).
