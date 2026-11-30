@@ -325,11 +325,13 @@ class FullSnapshotTests(unittest.TestCase):
                 class Sampler:
                     enrich_processes = app.Sampler.enrich_processes
 
-                    def __init__(self, specs):
+                    def __init__(self, specs, short_sections=None):
                         self.gpu = SimpleNamespace(close=lambda: None)
                         self.process_details = {}
 
-                    def sample(self, interval):
+                    def sample(self, interval, on_summary=None):
+                        if on_summary:
+                            on_summary(data)
                         return data
 
                 output = io.StringIO()

@@ -71,7 +71,7 @@ Download the archive for your OS and CPU under [latest release assets](https://g
 | --- | --- | --- |
 | Linux | `sysinfo-vVERSION-linux-ARCH.tar.gz` | `./sysinfo --live` |
 | macOS | `sysinfo-vVERSION-macos-ARCH.tar.gz` | `./sysinfo --live` |
-| Windows | `sysinfo-vVERSION-windows-ARCH.zip` | `.\sysinfo.exe --live` in PowerShell |
+| Windows | `sysinfo-vVERSION-windows-ARCH.zip` | `.\sysinfo.exe --live` in PowerShell. Keep the adjacent runtime folder with the executable. |
 
 Use `--version` to check the executable’s release. Verify the archive using the release’s `SHA256SUMS` file. Linux builds target glibc 2.35 and later. macOS executables use ad-hoc signatures, and Windows executables are unsigned.
 
@@ -135,6 +135,8 @@ Sections accept commas or spaces. Use `--top N` and `--sort cpu|ram|both` to cho
 | `q` / `Ctrl+C` | Quit and restore the terminal |
 
 Graphs refresh every second by default and retain 60 samples. Set the interval with `-i` and the history length with `--history`. Smaller terminals use sparklines. PID and owner stay visible while process tables scroll where the terminal has room.
+
+On Windows, a one-shot report measures activity during startup. Use `sysinfo -i 1` for a longer sample. Windows supplies load averages through a background counter, so one-shot reports show them as unavailable.
 
 ## GPU metrics
 

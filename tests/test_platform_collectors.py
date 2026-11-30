@@ -1,8 +1,10 @@
 """Check collector decoding and platform-specific keyboard controls."""
 
+import ctypes as C
 import os
 from pathlib import Path
 import plistlib
+import struct
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -10,10 +12,21 @@ from unittest import TestCase, main, skipUnless
 from unittest.mock import patch
 
 from test_process_view import app, arguments, fixture, render
-from sysinfo_platform import KeyEvent, MacGPU, windows_gpu_sample, windows_key
+from sysinfo_platform import (Adapter, AdapterLuid, DisplayAdapterName, KeyEvent, MacGPU, WindowsProcesses,
+                              gpu_instances, virtual_display, windows_gpu_sample, windows_key)
 
 
 class WindowsTests(TestCase):
+    def test_perflib_instance_bounds_and_64_bit_reading(self):
+        name = "adapter".encode("utf-16le") + b"\0\0"
+        instance = struct.pack("<II", 8 + len(name), 1) + name + struct.pack("<IIQ", 8, 16, 9 << 30)
+        size = 72 + len(instance)
+        data = struct.pack("<IIqqq16x", size, 1, 0, 123, 1000)
+        data += struct.pack("<6I", 0, 4, size - 48, 0, size - 64, 1) + instance
+        self.assertEqual(gpu_instances(data), (123, {"adapter": 9 << 30}))
+        self.assertEqual(gpu_instances(data[:-1]), (0, {}))
+        self.assertEqual(gpu_instances(data[:72] + b"\xff" * 4 + data[76:]), (0, {}))
+
     def test_wddm_merges_engines_memory_and_adapters(self):
         prefix = "luid_0x00000000_0x0000192A_phys_0"
         engine = lambda pid, idx, kind, value: {
@@ -25,7 +38,7 @@ class WindowsTests(TestCase):
             "processes": [{"Name": "pid_5_" + prefix, "DedicatedUsage": 512, "SharedUsage": 256},
                           {"Name": "pid_8_" + prefix, "DedicatedUsage": 0, "SharedUsage": 768}],
         }
-        devices, processes, notes = windows_gpu_sample({(0, 0x192a): ("Test GPU", 4096)}, counters)
+        devices, processes, notes = windows_gpu_sample({(0, 0x192a): Adapter("Test GPU", 4096)}, counters)
         self.assertFalse(notes)
         self.assertEqual(devices[0]["gpu_percent"], 60)
         self.assertEqual(devices[0]["vram_used_bytes"], 2048)
@@ -44,11 +57,43 @@ class WindowsTests(TestCase):
         self.assertIn("busiest engine", text)
 
     def test_unavailable_counters_are_not_zero(self):
-        devices, processes, notes = windows_gpu_sample({(0, 1): ("Integrated graphics", None)}, {})
+        devices, processes, notes = windows_gpu_sample({(0, 1): Adapter("Integrated graphics", None)}, {})
         self.assertIsNone(devices[0]["gpu_percent"])
         self.assertIsNone(devices[0]["vram_used_bytes"])
         self.assertEqual(processes, [])
         self.assertTrue(notes)
+
+    def test_virtual_monitor_identity_uses_device_path(self):
+        paths = {1: r"\\?\PCI#VEN_10DE#physical", 2: r"\\?\ROOT#DISPLAY#0001"}
+
+        def describe(pointer):
+            request = C.cast(pointer, C.POINTER(DisplayAdapterName)).contents
+            request.path = paths[request.luid.low]
+            return 0
+
+        api = SimpleNamespace(user32=SimpleNamespace(DisplayConfigGetDeviceInfo=describe))
+        with patch.object(C, "windll", api, create=True):
+            self.assertFalse(virtual_display(AdapterLuid(1, 0)))
+            self.assertTrue(virtual_display(AdapterLuid(2, 0)))
+
+    def test_stale_counters_and_identical_physical_cards(self):
+        adapters = {(0, i): Adapter("Same model", 4096) for i in (1, 2)}
+        counters = {"adapters": [{"Name": "luid_0x0_0x3_phys_0", "DedicatedUsage": 4096}],
+                    "processes": [{"Name": "pid_7_luid_0x0_0x3_phys_0", "SharedUsage": 128}]}
+        devices, processes, _ = windows_gpu_sample(adapters, counters)
+        self.assertEqual([gpu["name"] for gpu in devices], ["Same model", "Same model"])
+        self.assertNotEqual(devices[0]["uuid"], devices[1]["uuid"])
+        self.assertFalse(processes)
+
+    def test_windows_cpu_rates_respect_process_lifetime(self):
+        initial = {(7, 100): ("first", 0, 100), (8, 200): ("old", 100, 500)}
+        current = {(7, 100): ("first", 5000000, 200), (8, 300): ("new", 0, 600)}
+        with patch("sysinfo_platform.windows_process_times", side_effect=[initial, current]), \
+             patch("sysinfo_platform.time.monotonic", side_effect=[10, 11]), \
+             patch("sysinfo_platform.windows_owners", return_value={7: "tester", 8: "tester"}):
+            first, new = WindowsProcesses().sample(2, 1000)
+        self.assertEqual((first["cpu_core_percent"], first["cpu_percent"], first["ram_percent"]), (50, 25, 20))
+        self.assertIsNone(new["cpu_percent"])
 
     def test_windows_keyboard_keys(self):
         self.assertEqual(windows_key(KeyEvent(1, 1, 0x25, 0, 0, 0x10)), "page_left")

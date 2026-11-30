@@ -84,15 +84,19 @@ def build(tag, os_name, arch, output):
         entry = work / "sysinfo.py"
         shutil.copy2(ROOT / "sysinfo", entry)
         (work / "sysinfo_build_version.py").write_text(f"VERSION = {tag!r}\n", encoding="utf-8")
-        subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--console",
+        layout = ["--onedir", "--contents-directory", f"sysinfo-runtime-{tag}"] if os_name == "windows" else ["--onefile"]
+        subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", *layout, "--console",
                         "--noupx", "--name", "sysinfo", "--paths", str(ROOT), "--paths", str(work),
                         "--distpath", str(work / "dist"), "--specpath", str(work), "--workpath", str(work / "build"),
                         str(entry)], check=True, cwd=work)
         name = "sysinfo.exe" if os_name == "windows" else "sysinfo"
         package = work / archive_root
-        package.mkdir()
         binary = package / name
-        shutil.copy2(work / "dist" / name, binary)
+        if os_name == "windows":
+            (work / "dist" / "sysinfo").rename(package)
+        else:
+            package.mkdir()
+            shutil.copy2(work / "dist" / name, binary)
         smoke_test(binary, tag, work, os_name)
         shutil.copy2(ROOT / "LICENSE", package)
         copy_notices(package / "third-party-licenses")

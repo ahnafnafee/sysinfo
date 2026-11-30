@@ -67,7 +67,29 @@ try {
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
     Copy-Item -LiteralPath (Join-Path $extracted 'LICENSE') -Destination $root -Force
     Copy-Item -LiteralPath (Join-Path $extracted 'third-party-licenses') -Destination $root -Recurse -Force
+    # Publish the matching runtime before switching the executable. Older
+    # single-file archives have no runtime directory.
+    $runtimeName = "sysinfo-runtime-$tag"
+    $runtime = Join-Path $extracted $runtimeName
+    $installedRuntime = Join-Path $bin $runtimeName
+    if ((Test-Path -LiteralPath $runtime -PathType Container) -and !(Test-Path -LiteralPath $installedRuntime)) {
+        $stagedRuntime = Join-Path $bin ("runtime-stage-" + [Guid]::NewGuid())
+        try {
+            Copy-Item -LiteralPath $runtime -Destination $stagedRuntime -Recurse
+            try {
+                [IO.Directory]::Move($stagedRuntime, $installedRuntime)
+            } catch [IO.IOException] {
+                if (!(Test-Path -LiteralPath $installedRuntime -PathType Container)) { throw }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $stagedRuntime) { Remove-Item -LiteralPath $stagedRuntime -Recurse -Force }
+        }
+    }
     Copy-Item -LiteralPath $binary -Destination $pending
+    $pendingVersion = & $pending --version
+    if ($LASTEXITCODE -ne 0 -or $pendingVersion -cne "sysinfo $tag") {
+        throw 'The staged executable failed its version check.'
+    }
     if ([IO.File]::Exists($target)) {
         [IO.File]::Replace($pending, $target, [NullString]::Value)
     } else {

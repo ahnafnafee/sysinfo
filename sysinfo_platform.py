@@ -1,16 +1,18 @@
 """Native inventory, GPU, and console input used on macOS and Windows."""
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 import json
 import math
+import mmap
 import os
 import platform
 import plistlib
 import re
+import struct
 import sys
 import time
+from typing import NamedTuple, Optional
 from uuid import UUID
 from xml.parsers.expat import ExpatError
 
@@ -56,24 +58,36 @@ def mac_inventory(run):
 
 
 def windows_inventory(run):
-    info = powershell(run, """
-        @{
-            system = @(Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer,Model,NumberOfProcessors)
-            cpus = @(Get-CimInstance Win32_Processor | Select-Object Name,MaxClockSpeed)
-            disks = @(Get-CimInstance Win32_DiskDrive | Select-Object DeviceID,Model,MediaType,InterfaceType,Size)
-            displays = @(Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility)
-        } | ConvertTo-Json -Depth 3 -Compress
-    """)
+    queries = {
+        "system": ("Win32_ComputerSystem", "Manufacturer,Model,NumberOfProcessors"),
+        "cpus": ("Win32_Processor", "Name,MaxClockSpeed"),
+        "disks": ("Win32_DiskDrive", "DeviceID,Model,MediaType,InterfaceType,Size"),
+    }
+    try:
+        import _wmi  # CPython 3.12+; older source installs use PowerShell.
+    except ImportError:
+        fields = [f"{key} = @(Get-CimInstance {table} | Select-Object {columns})"
+                  for key, (table, columns) in queries.items()]
+        info = powershell(run, "@{" + ";".join(fields) + "} | ConvertTo-Json -Depth 3 -Compress")
+    else:
+        info = {}
+        for key, (table, columns) in queries.items():
+            try:
+                result = _wmi.exec_query(f"SELECT {columns} FROM {table}")
+            except OSError:
+                continue
+            info[key] = [dict(field.split("=", 1) for field in row.split("\0") if "=" in field)
+                         for row in result.split("\0\0") if row]
     machine = next(iter(info.get("system", [])), {})
     cpu = next(iter(info.get("cpus", [])), {})
     return {"os": "Windows " + platform.release(), "manufacturer": machine.get("Manufacturer") or "",
             "model": machine.get("Model") or "", "cpu_model": cpu.get("Name") or platform.processor(),
-            "sockets": machine.get("NumberOfProcessors") or "?", "cpu_max_mhz": cpu.get("MaxClockSpeed"),
+            "sockets": reading(machine, "NumberOfProcessors") or "?", "cpu_max_mhz": reading(cpu, "MaxClockSpeed"),
             "disks": [{"device": d["DeviceID"], "model": d.get("Model") or "", "kind": d.get("MediaType") or "Disk",
-                       "transport": d.get("InterfaceType") or "", "size_bytes": d.get("Size") or 0}
+                       "transport": d.get("InterfaceType") or "", "size_bytes": reading(d, "Size") or 0}
                       for d in info.get("disks", []) if d.get("DeviceID")],
-            "display_devices": [{"bus": "WDDM", "vendor": d.get("AdapterCompatibility") or "",
-                                 "name": d.get("Name") or "Graphics adapter"} for d in info.get("displays", [])]}
+            "display_devices": [{"bus": "WDDM", "vendor": gpu.vendor, "name": gpu.name}
+                                for gpu in dxgi_adapters().values()]}
 
 
 def valid_number(value):
@@ -165,6 +179,165 @@ class MacGPU:
         return devices, processes, notes
 
 
+class UnicodeString(C.Structure):
+    _fields_ = [("length", C.c_uint16), ("capacity", C.c_uint16), ("buffer", C.c_void_p)]
+
+
+def windows_swap():
+    """Sum page-file size and usage directly from SystemPageFileInformation."""
+    buffer = C.create_string_buffer(65536)
+    size = C.c_uint32()
+    if C.windll.ntdll.NtQuerySystemInformation(18, buffer, len(buffer), C.byref(size)) == 0:
+        pages = used = offset = 0
+        while offset + 16 <= size.value:
+            step, capacity, occupied, _ = struct.unpack_from("<4I", buffer, offset)
+            pages += capacity
+            used += occupied
+            if not step:
+                break
+            offset += step
+        return {"total_bytes": pages * mmap.PAGESIZE, "used_bytes": used * mmap.PAGESIZE,
+                "percent": round(100 * used / pages, 1) if pages else 0.0}
+    swap = psutil.swap_memory()
+    return {"total_bytes": swap.total, "used_bytes": swap.used, "percent": swap.percent}
+
+
+class MemoryStatus(C.Structure):
+    _fields_ = [("length", C.c_uint32), ("load", C.c_uint32),
+                ("total", C.c_uint64), ("available", C.c_uint64), ("remaining_fields", C.c_uint64 * 5)]
+
+
+def physical_memory():
+    if os.name == "nt":
+        status = MemoryStatus(C.sizeof(MemoryStatus))
+        if C.windll.kernel32.GlobalMemoryStatusEx(C.byref(status)) and status.total:
+            used = status.total - status.available
+            return {"total_bytes": status.total, "used_bytes": used, "available_bytes": status.available,
+                    "cached_bytes": 0, "percent": round(100 * used / status.total, 1)}
+    vm = psutil.virtual_memory()
+    return {"total_bytes": vm.total, "used_bytes": vm.total - vm.available, "available_bytes": vm.available,
+            "cached_bytes": getattr(vm, "cached", 0), "percent": vm.percent}
+
+
+class SystemProcessInfo(C.Structure):
+    """Leading fields of SYSTEM_PROCESS_INFORMATION through WorkingSetSize."""
+
+    _fields_ = [("next", C.c_uint32), ("threads", C.c_uint32), ("reserved", C.c_byte * 24),
+                ("created", C.c_int64), ("user", C.c_int64), ("kernel", C.c_int64),
+                ("image", UnicodeString), ("priority", C.c_int32), ("pid", C.c_size_t),
+                ("parent", C.c_size_t), ("handles", C.c_uint32), ("session", C.c_uint32),
+                ("key", C.c_size_t), ("peak_virtual", C.c_size_t), ("virtual", C.c_size_t),
+                ("faults", C.c_uint32), ("peak_working_set", C.c_size_t), ("rss", C.c_size_t)]
+
+
+def windows_process_times():
+    """Read CPU ticks, names and working sets for every PID in one kernel query."""
+    capacity = 4 * 1024 * 1024
+    required = C.c_uint32()
+    while capacity <= 256 * 1024 * 1024:
+        buffer = C.create_string_buffer(capacity)
+        status = C.windll.ntdll.NtQuerySystemInformation(5, buffer, capacity, C.byref(required))
+        if status == 0:
+            break
+        if status & 0xffffffff != 0xc0000004:  # STATUS_INFO_LENGTH_MISMATCH
+            raise OSError(f"SystemProcessInformation failed ({status:#x})")
+        capacity = max(capacity * 2, required.value + 65536)
+    else:
+        raise OSError("SystemProcessInformation exceeded buffer limit")
+
+    rows = {}
+    offset = 0
+    while offset + C.sizeof(SystemProcessInfo) <= required.value:
+        info = SystemProcessInfo.from_buffer(buffer, offset)
+        if info.pid:
+            name = C.wstring_at(info.image.buffer, info.image.length // 2) if info.image.buffer else "unknown"
+            rows[info.pid, info.created] = (name, info.user + info.kernel, info.rss)
+        if not info.next:
+            break
+        offset += info.next
+    return rows
+
+
+class WtsProcess(C.Structure):
+    _fields_ = [("session", C.c_uint32), ("pid", C.c_uint32), ("name", C.c_wchar_p), ("sid", C.c_void_p)]
+
+
+def windows_owners():
+    """Enumerate owners together and resolve each distinct account only once."""
+    entries = C.POINTER(WtsProcess)()
+    count = C.c_uint32()
+    wts, security = C.windll.wtsapi32, C.windll.advapi32
+    if not wts.WTSEnumerateProcessesW(None, 0, 1, C.byref(entries), C.byref(count)):
+        return {}
+    owners, accounts = {}, {}
+    try:
+        for entry in entries[:count.value]:
+            if not entry.sid:
+                continue
+            sid = C.c_void_p(entry.sid)
+            key = C.string_at(sid, security.GetLengthSid(sid))
+            if key not in accounts:
+                name, domain = C.create_unicode_buffer(256), C.create_unicode_buffer(256)
+                n, d, kind = C.c_uint32(len(name)), C.c_uint32(len(domain)), C.c_uint32()
+                if security.LookupAccountSidW(None, sid, name, C.byref(n), domain, C.byref(d), C.byref(kind)):
+                    accounts[key] = (domain.value + "\\" if domain.value else "") + name.value
+                else:
+                    accounts[key] = None
+            owners[entry.pid] = accounts[key]
+    finally:
+        wts.WTSFreeMemory(entries)
+    return owners
+
+
+def windows_executable(pid):
+    api = C.windll.kernel32
+    api.OpenProcess.restype = C.c_void_p
+    handle = C.c_void_p(api.OpenProcess(0x1000, False, pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if handle:
+        try:
+            size = C.c_uint32(32768)
+            name = C.create_unicode_buffer(size.value)
+            if api.QueryFullProcessImageNameW(handle, 0, name, C.byref(size)):
+                return name.value
+        finally:
+            api.CloseHandle(handle)
+    return None
+
+
+class WindowsProcesses:
+    def __init__(self):
+        self.previous = windows_process_times()
+        self.timestamp = time.monotonic()
+
+    def sample(self, logical_cpus, total_ram):
+        owners = windows_owners()
+        current = windows_process_times()
+        stamp = time.monotonic()
+        elapsed = stamp - self.timestamp
+        rows = []
+        for key, (name, ticks, rss) in current.items():
+            pid, _ = key
+            previous = self.previous.get(key)
+            cpu = (ticks - previous[1]) / (100000 * elapsed) if previous and elapsed > 0 else None
+            owner = owners.get(pid)
+            if owner is None:
+                try:
+                    owner = psutil.Process(pid).username()
+                except psutil.Error:
+                    owner = "?"
+            rows.append({"pid": pid, "name": name, "user": owner, "cpu_core_percent": cpu,
+                         "cpu_percent": cpu / logical_cpus if cpu is not None else None,
+                         "ram_bytes": rss, "ram_percent": 100 * rss / total_ram})
+        self.previous, self.timestamp = current, stamp
+        return rows
+
+
+class Adapter(NamedTuple):
+    name: str
+    dedicated_bytes: Optional[int]
+    vendor: str = ""
+
+
 class AdapterLuid(C.Structure):
     _fields_ = [("low", C.c_uint32), ("high", C.c_int32)]
 
@@ -176,9 +349,23 @@ class AdapterDescription(C.Structure):
                 ("shared_system", C.c_size_t), ("luid", AdapterLuid), ("flags", C.c_uint32)]
 
 
+class DisplayAdapterName(C.Structure):
+    _fields_ = [("type", C.c_uint32), ("size", C.c_uint32), ("luid", AdapterLuid),
+                ("id", C.c_uint32), ("path", C.c_wchar * 128)]
+
+
+def virtual_display(luid):
+    info = DisplayAdapterName(4, C.sizeof(DisplayAdapterName), luid)
+    status = C.windll.user32.DisplayConfigGetDeviceInfo(C.byref(info))
+    return status == 0 and info.path.upper().startswith(r"\\?\ROOT#DISPLAY#")
+
+
 def dxgi_adapters():
     # IDXGIFactory1 and IDXGIAdapter1 use their documented COM vtable order.
-    dxgi = C.WinDLL("dxgi")
+    try:
+        dxgi = C.WinDLL("dxgi")
+    except OSError:
+        return {}
     factory = C.c_void_p()
     iid = UUID("770aae78-f26f-4dba-a829-253c83d1b387").bytes_le
     if dxgi.CreateDXGIFactory1(C.byref(C.create_string_buffer(iid)), C.byref(factory)) != 0:
@@ -198,9 +385,11 @@ def dxgi_adapters():
             try:
                 desc = AdapterDescription()
                 describe = method(adapter, 10, C.c_long, C.POINTER(AdapterDescription))
-                if describe(adapter, C.byref(desc)) == 0 and not desc.flags & 2:
+                if describe(adapter, C.byref(desc)) == 0 and not desc.flags & 3 and not virtual_display(desc.luid):
                     key = (desc.luid.high & 0xffffffff, desc.luid.low)
-                    adapters[key] = (desc.name, desc.dedicated_video or None)
+                    vendors = {0x10de: "NVIDIA", 0x8086: "Intel", 0x1002: "AMD"}
+                    adapters[key] = Adapter(desc.name, desc.dedicated_video or None,
+                                            vendors.get(desc.vendor, f"0x{desc.vendor:04x}"))
             finally:
                 method(adapter, 2, C.c_ulong)(adapter)
     finally:
@@ -218,6 +407,8 @@ def windows_gpu_sample(adapters, counters):
             if match:
                 pid, high, low, physical, engine, kind = match.groups()
                 physical_key = (int(high, 16), int(low, 16), int(physical))
+                if physical_key[:2] not in adapters:
+                    continue
                 yield physical_key, int(pid) if pid else None, engine, kind, [reading(row, key) for key in keys]
 
     adapter_memory = {key: values for key, _, _, _, values in items("adapters", "DedicatedUsage", "SharedUsage")}
@@ -236,12 +427,13 @@ def windows_gpu_sample(adapters, counters):
     keys.update((*luid, 0) for luid in adapters if not any(key[:2] == luid for key in keys))
     devices, processes = {}, []
     for index, key in enumerate(sorted(keys)):
-        name, total = adapters.get(key[:2], ("WDDM GPU", None))
+        adapter = adapters[key[:2]]
         dedicated, shared = adapter_memory.get(key, (None, None))
         engines = engine_totals.get(key)
         load = min(max(engines.values()), 100) if engines else None
         identity = f"luid_{key[0]:08x}_{key[1]:08x}_phys_{key[2]}"
-        devices[key] = gpu_device(index, identity, name, "WDDM", load, total, dedicated, shared_memory_bytes=shared)
+        devices[key] = gpu_device(index, identity, adapter.name, "WDDM", load, adapter.dedicated_bytes,
+                                  dedicated, shared_memory_bytes=shared)
     for key, pid in sorted(set(process_memory) | set(activity)):
         dedicated, shared = process_memory.get((key, pid), (None, None))
         load, kind = activity.get((key, pid), (None, "WDDM"))
@@ -251,42 +443,105 @@ def windows_gpu_sample(adapters, counters):
     return list(devices.values()), processes, notes
 
 
+def gpu_instances(data):
+    """Decode one PERF_MULTIPLE_INSTANCES result with 64-bit counter values."""
+    if len(data) < 72:
+        return 0, {}
+    total, count, _, timestamp = struct.unpack_from("<IIqq", data)
+    status, kind, block_size, _, instance_size, instances = struct.unpack_from("<6I", data, 48)
+    if (count != 1 or status or kind != 4 or total != len(data)
+            or block_size != total - 48 or instance_size != block_size - 16):
+        return 0, {}
+    values = {}
+    offset = 72
+    for _ in range(instances):
+        if offset + 8 > total:
+            return 0, {}
+        header, _ = struct.unpack_from("<II", data, offset)
+        value_at = offset + header
+        if header < 10 or header % 2 or value_at + 16 > total:
+            return 0, {}
+        name = data[offset + 8:value_at].decode("utf-16le", errors="replace").partition("\0")[0]
+        width, length, value = struct.unpack_from("<IIQ", data, value_at)
+        if width != 8 or length < 16 or value_at + length > total:
+            return 0, {}
+        values[name] = value
+        offset = value_at + length
+    return timestamp, values
+
+
+class WindowsGPUCounters:
+    """Query the Windows GPU provider directly, without loading the PDH catalog."""
+
+    def __init__(self):
+        self.api = C.windll.advapi32
+        self.handles = {}
+        self.buffer = C.create_string_buffer(256 * 1024)
+        # Windows GPU Performance Counters provider counterset GUIDs and IDs.
+        engine = "978c167d-4764-4d9c-9824-14747351dc81"
+        adapter = "be2139c7-ab81-424d-b107-d87f7c9322ac"
+        process = "f802502b-77b4-4713-81b3-3be05759da5d"
+        for group, field, guid, counter in (
+            ("engines", "UtilizationPercentage", engine, 2),
+            ("adapters", "DedicatedUsage", adapter, 2), ("adapters", "SharedUsage", adapter, 3),
+            ("processes", "DedicatedUsage", process, 4), ("processes", "SharedUsage", process, 5),
+        ):
+            query = C.c_void_p()
+            if self.api.PerfOpenQueryHandle(None, C.byref(query)):
+                continue
+            # PERF_COUNTER_IDENTIFIER followed by a padded UTF-16 wildcard.
+            request = bytearray(struct.pack("<16s6I8s", UUID(guid).bytes_le, 0, 48, counter, 0xffffffff, 0, 0, b"*"))
+            identifier = (C.c_char * len(request)).from_buffer(request)
+            if self.api.PerfAddCounters(query, identifier, len(request)) or struct.unpack_from("<I", request, 16)[0]:
+                self.api.PerfCloseQueryHandle(query)
+            else:
+                self.handles[group, field] = query
+        self.previous = self.read(self.handles.get(("engines", "UtilizationPercentage")))
+
+    def read(self, handle):
+        if handle:
+            size = C.c_uint32()
+            while True:
+                status = self.api.PerfQueryCounterData(handle, self.buffer, len(self.buffer), C.byref(size))
+                if status == 0 and size.value <= len(self.buffer):
+                    return gpu_instances(self.buffer[:size.value])
+                if status != 8 or not len(self.buffer) < size.value <= 64 * 1024 * 1024:
+                    break
+                self.buffer = C.create_string_buffer(size.value + 4096)
+        return 0, {}
+
+    def sample(self):
+        groups = defaultdict(dict)
+        for (group, field), handle in self.handles.items():
+            timestamp, values = self.read(handle)
+            if group == "engines":
+                then, previous = self.previous
+                self.previous = timestamp, values
+                elapsed = timestamp - then
+                values = {name: 100 * (ticks - previous[name]) / elapsed for name, ticks in values.items()
+                          if elapsed > 0 and name in previous and ticks >= previous[name]}
+            for name, value in values.items():
+                groups[group].setdefault(name, {"Name": name})[field] = value
+        return {group: rows.values() for group, rows in groups.items()}
+
+    def close(self):
+        for handle in self.handles.values():
+            self.api.PerfCloseQueryHandle(handle)
+        self.handles.clear()
+
+
 class WindowsGPU:
     backend = "WDDM"
 
-    def __init__(self, run, nvidia):
-        self.run = run
-        self.nvidia = nvidia
-        try:
-            self.adapters = dxgi_adapters()
-        except OSError:
-            self.adapters = {}
-        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sysinfo-wddm")
-        self.previous = None
-        self.next = self.worker.submit(self.collect)
-
-    def collect(self):
-        return powershell(self.run, """
-            $ErrorActionPreference = 'SilentlyContinue'
-            @{
-              engines = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine |
-                Select-Object Name,UtilizationPercentage)
-              adapters = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory |
-                Select-Object Name,DedicatedUsage,SharedUsage)
-              processes = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory |
-                Select-Object Name,DedicatedUsage,SharedUsage)
-            } | ConvertTo-Json -Depth 3 -Compress
-        """, timeout=5)
+    def __init__(self, nvidia_reader, sensors=True):
+        self.counters = WindowsGPUCounters()
+        self.adapters = dxgi_adapters()
+        self.nvidia = nvidia_reader() if sensors or not self.adapters else None
 
     def snapshot(self):
-        if self.next is None:
-            self.next = self.worker.submit(self.collect)
-        if self.previous is None or self.next.done():
-            self.previous = self.next.result()
-            self.next = None
-        devices, processes, notes = windows_gpu_sample(self.adapters, self.previous)
-        if self.nvidia.native:
-            native_devices, native_processes, native_notes = self.nvidia.snapshot()
+        devices, processes, notes = windows_gpu_sample(self.adapters, self.counters.sample())
+        if self.nvidia and self.nvidia.native:
+            native_devices, native_processes, native_notes = self.nvidia.snapshot(include_processes=not devices)
             if not devices:
                 self.backend = self.nvidia.backend
                 return native_devices, native_processes, native_notes
@@ -301,8 +556,9 @@ class WindowsGPU:
         return devices, processes, notes
 
     def close(self):
-        self.worker.shutdown(wait=False, cancel_futures=True)
-        self.nvidia.close()
+        self.counters.close()
+        if self.nvidia:
+            self.nvidia.close()
 
 
 class KeyEvent(C.Structure):
