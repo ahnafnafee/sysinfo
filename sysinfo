@@ -179,7 +179,8 @@ class SnapshotCache:
 def hardware():
     inventory = {"darwin": mac_inventory, "win32": windows_inventory}.get(sys.platform)
     if inventory:
-        frequency = psutil.cpu_freq()
+        read_frequency = getattr(psutil, "cpu_freq", None)
+        frequency = read_frequency() if read_frequency else None
         return {"hostname": socket.gethostname(), "kernel": platform.release(),
                 "architecture": platform.machine(), "shell": os.environ.get("SHELL") or os.environ.get("COMSPEC", "unknown"),
                 "manufacturer": "", "model": "", "board": "", "sockets": "?", "numa_nodes": "?",

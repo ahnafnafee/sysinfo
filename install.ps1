@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$pythonPath = (Get-Command $Python -CommandType Application).Source
+$pythonPath = (Get-Command $Python -CommandType Application | Select-Object -First 1).Source
 & $pythonPath -c 'import sys; sys.exit(sys.version_info < (3, 9))'
 if ($LASTEXITCODE -ne 0) { throw 'Python 3.9 or newer is required.' }
 
@@ -16,7 +16,7 @@ $app = Join-Path $root 'share/sysinfo'
 $vendor = Join-Path $app 'vendor'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('sysinfo-' + [Guid]::NewGuid())
 try {
-    $uv = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue
+    $uv = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $requirements = Join-Path $PSScriptRoot 'requirements.txt'
     if ($uv) {
         & $uv.Source pip install --python $pythonPath --target $stage --requirement $requirements

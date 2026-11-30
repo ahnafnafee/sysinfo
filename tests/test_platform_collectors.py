@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest import TestCase, main, skipUnless
 from unittest.mock import patch
 
@@ -92,6 +93,14 @@ assert restored.value == original.value
 
 
 class MacTests(TestCase):
+    def test_inventory_without_cpu_frequency_api(self):
+        psutil = SimpleNamespace(cpu_count=lambda logical=True: 8 if logical else 4)
+        with patch.object(app, "psutil", psutil), patch.object(app.sys, "platform", "darwin"), \
+             patch.object(app, "mac_inventory", return_value={"os": "macOS", "disks": [], "display_devices": []}):
+            inventory = app.hardware()
+        self.assertEqual(inventory["logical_cpus"], 8)
+        self.assertIsNone(inventory["cpu_max_mhz"])
+
     def test_iokit_rates_and_unified_memory(self):
         first = [{"IORegistryEntryID": 19, "PerformanceStatistics": {
             "Device Utilization %": 24, "Alloc system memory": 4096},
