@@ -29,13 +29,20 @@ if os.name != "nt":
     import termios
     import tty
 
-# Local NVIDIA bindings keep the system Python and existing Rich/psutil packages.
-_script_path = Path(__file__).resolve()
-_vendor = _script_path.parent / "vendor"
-if not _vendor.is_dir():
-    _vendor = _script_path.parent.parent / "share/sysinfo/vendor"
-if _vendor.is_dir():
-    sys.path.insert(0, str(_vendor))
+# Source installs use private dependencies. Standalone builds bundle them.
+FROZEN = getattr(sys, "frozen", False)
+if not FROZEN:
+    _script_path = Path(__file__).resolve()
+    _vendor = _script_path.parent / "vendor"
+    if not _vendor.is_dir():
+        _vendor = _script_path.parent.parent / "share/sysinfo/vendor"
+    if _vendor.is_dir():
+        sys.path.insert(0, str(_vendor))
+
+try:
+    from sysinfo_build_version import VERSION
+except ImportError:
+    VERSION = "development"
 try:
     import pynvml
 except ImportError:
@@ -71,9 +78,17 @@ _USER_RGB_USED = set()
 
 def run(argv, timeout=5):
     """Never use a shell; unavailable tools and permissions are nonfatal."""
+    env = {**os.environ, "LC_ALL": "C"}
+    if FROZEN and sys.platform.startswith("linux"):
+        # Keep system tools on the system's loader path.
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is None:
+            env.pop("LD_LIBRARY_PATH", None)
+        else:
+            env["LD_LIBRARY_PATH"] = original
     try:
         result = subprocess.run(argv, capture_output=True, text=True,
-                                timeout=timeout, env={**os.environ, "LC_ALL": "C"},
+                                timeout=timeout, env=env,
                                 encoding="utf-8" if os.name == "nt" else None, errors="replace")
         if result.returncode:
             return None, (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
@@ -1568,6 +1583,11 @@ def parse_sections(values, full, watch):
 
 
 def main():
+    if FROZEN and os.name == "nt":
+        import ctypes
+
+        # Native helpers should resolve DLLs from Windows' normal search path.
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
     if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Rich system overview, resource views, and a live TUI with process/user attribution (read-only).",
@@ -1620,6 +1640,7 @@ Fresh resource samples replace it; view changes reuse the latest sampled frame.
 --user filters process/user tables; device and system totals cover the machine.
 JSON includes the complete snapshot regardless of the selected display sections.
 """)
+    parser.add_argument("--version", action="version", version=f"sysinfo {VERSION}")
     parser.add_argument("sections", nargs="*", metavar="SECTION[,SECTION...]", help="sections to display (default: overview)")
     parser.add_argument("-w", "--watch", "--live", action="store_true", help="live Rich TUI with view hotkeys (q or Ctrl+C exits)")
     parser.add_argument("--tui", action="store_true", help="alias for --watch")

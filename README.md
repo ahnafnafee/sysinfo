@@ -36,6 +36,18 @@
 
 ## Install
 
+Download the archive for your OS and CPU under [latest release assets](https://github.com/ahnafnafee/sysinfo/releases/latest). Linux, macOS, and Windows each have **x64** and **ARM64** builds. The executable bundles Python and its dependencies.
+
+| Platform | Archive | Start from the extracted folder |
+| --- | --- | --- |
+| Linux | `sysinfo-vVERSION-linux-ARCH.tar.gz` | `./sysinfo --live` |
+| macOS | `sysinfo-vVERSION-macos-ARCH.tar.gz` | `./sysinfo --live` |
+| Windows | `sysinfo-vVERSION-windows-ARCH.zip` | `.\sysinfo.exe --live` in PowerShell |
+
+Use `--version` to check the executable’s release. Verify the archive using the release’s `SHA256SUMS` file. Linux builds target glibc 2.35 and later. macOS executables use ad-hoc signatures, and Windows executables are unsigned.
+
+### Build or install from source
+
 You’ll need **Python 3.9 or newer** and either **pip** or **uv**. The installers keep dependencies in their own directory and require no administrator privileges for a user install.
 
 <details open>
@@ -128,7 +140,7 @@ GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Wi
 
 ## Releases
 
-Each update to `main` that passes CI publishes a GitHub release with source archives and generated release notes. Versions start at `v0.1.0`. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version.
+Each update to `main` that passes CI publishes a GitHub release with six platform archives, SHA-256 checksums, source archives, and generated release notes. Versions start at `v0.1.0`. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version.
 
 ## License
 
