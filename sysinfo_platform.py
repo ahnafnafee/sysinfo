@@ -1,6 +1,7 @@
 """Native inventory, GPU, and console input used on macOS and Windows."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 import ctypes as C
 import json
 import math
@@ -41,20 +42,174 @@ def plist(run, command, default):
     return result if isinstance(result, type(default)) else default
 
 
+def mac_sysctl(name):
+    """Read a small sysctl value without launching a subprocess."""
+    libc = C.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    query = libc.sysctlbyname
+    query.argtypes = [C.c_char_p, C.c_void_p, C.POINTER(C.c_size_t), C.c_void_p, C.c_size_t]
+    query.restype = C.c_int
+    size = C.c_size_t()
+    if query(name.encode(), None, C.byref(size), None, 0) or not 0 < size.value <= 4096:
+        return None
+    data = C.create_string_buffer(size.value)
+    if query(name.encode(), data, C.byref(size), None, 0):
+        return None
+    raw = data.raw[:size.value]
+    return raw.rstrip(b"\0").decode("utf-8", "replace") if name in {
+        "hw.model", "machdep.cpu.brand_string"} else int.from_bytes(raw, sys.byteorder)
+
+
+class MacRegistry:
+    """Read the IOService registry directly; every CF object and Mach port is released."""
+
+    def __init__(self):
+        self.io = C.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        self.cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        self.keys = {}
+        signatures = {
+            "IOServiceMatching": (C.c_void_p, [C.c_char_p]),
+            "IOServiceGetMatchingServices": (C.c_int, [C.c_uint, C.c_void_p, C.POINTER(C.c_uint)]),
+            "IOIteratorNext": (C.c_uint, [C.c_uint]),
+            "IOObjectRelease": (C.c_int, [C.c_uint]),
+            "IORegistryEntryGetRegistryEntryID": (C.c_int, [C.c_uint, C.POINTER(C.c_uint64)]),
+            "IORegistryEntryGetName": (C.c_int, [C.c_uint, C.c_void_p]),
+            "IORegistryEntryFromPath": (C.c_uint, [C.c_uint, C.c_char_p]),
+            "IORegistryEntryGetChildIterator": (C.c_int, [C.c_uint, C.c_char_p, C.POINTER(C.c_uint)]),
+            "IORegistryEntryCreateCFProperty": (C.c_void_p, [C.c_uint, C.c_void_p, C.c_void_p, C.c_uint]),
+        }
+        for name, (result, args) in signatures.items():
+            function = getattr(self.io, name)
+            function.restype, function.argtypes = result, args
+        signatures = {
+            "CFStringCreateWithCString": (C.c_void_p, [C.c_void_p, C.c_char_p, C.c_uint32]),
+            "CFPropertyListCreateData": (C.c_void_p, [C.c_void_p, C.c_void_p, C.c_long, C.c_ulong, C.c_void_p]),
+            "CFDataGetLength": (C.c_long, [C.c_void_p]),
+            "CFDataGetBytePtr": (C.c_void_p, [C.c_void_p]),
+            "CFRelease": (None, [C.c_void_p]),
+        }
+        for name, (result, args) in signatures.items():
+            function = getattr(self.cf, name)
+            function.restype, function.argtypes = result, args
+
+    def close(self):
+        for key in self.keys.values():
+            self.cf.CFRelease(key)
+        self.keys.clear()
+
+    def product_name(self):
+        entry = self.io.IORegistryEntryFromPath(0, b"IODeviceTree:/product")
+        if not entry:
+            return None
+        try:
+            return mac_text(self.property(entry, "product-name"))
+        finally:
+            self.io.IOObjectRelease(entry)
+
+    def property(self, entry, name):
+        if name not in self.keys:
+            key = self.cf.CFStringCreateWithCString(None, name.encode(), 0x08000100)
+            if not key:
+                return None
+            self.keys[name] = key
+        value = self.io.IORegistryEntryCreateCFProperty(entry, self.keys[name], None, 0)
+        if not value:
+            return None
+        data = None
+        try:
+            data = self.cf.CFPropertyListCreateData(None, value, 200, 0, None)
+            if data:
+                raw = C.string_at(self.cf.CFDataGetBytePtr(data), self.cf.CFDataGetLength(data))
+                return plistlib.loads(raw)
+        except (ValueError, TypeError, OverflowError, ExpatError):
+            return None
+        finally:
+            if data:
+                self.cf.CFRelease(data)
+            self.cf.CFRelease(value)
+
+    @contextmanager
+    def entries(self, iterator):
+        """Release both the iterator and entries, including on exceptions."""
+        entries = []
+        try:
+            while True:
+                entry = self.io.IOIteratorNext(iterator)
+                if not entry:
+                    break
+                entries.append(entry)
+            yield entries
+        finally:
+            for entry in entries:
+                self.io.IOObjectRelease(entry)
+            self.io.IOObjectRelease(iterator)
+
+    def snapshot(self, class_name="IOAccelerator", clients=True):
+        iterator = C.c_uint()
+        matching = self.io.IOServiceMatching(class_name.encode())
+        if not matching:
+            raise OSError("IOKit service matching is unavailable")
+        if self.io.IOServiceGetMatchingServices(0, matching, C.byref(iterator)):
+            raise OSError("IOKit services are unavailable")
+        result = []
+        with self.entries(iterator.value) as entries:
+            for entry in entries:
+                identity, name = C.c_uint64(), C.create_string_buffer(128)
+                self.io.IORegistryEntryGetRegistryEntryID(entry, C.byref(identity))
+                self.io.IORegistryEntryGetName(entry, name)
+                row = {"IORegistryEntryID": identity.value, "IORegistryEntryName": name.value.decode("utf-8", "replace")}
+                keys = ("model", "PerformanceStatistics") if class_name == "IOAccelerator" else ("model", "product-name")
+                row.update((key, self.property(entry, key)) for key in keys)
+                if clients:
+                    children = C.c_uint()
+                    if not self.io.IORegistryEntryGetChildIterator(entry, b"IOService", C.byref(children)):
+                        with self.entries(children.value) as child_entries:
+                            rows = []
+                            for child in child_entries:
+                                self.io.IORegistryEntryGetRegistryEntryID(child, C.byref(identity))
+                                creator = self.property(child, "IOUserClientCreator")
+                                if creator:
+                                    rows.append({"IORegistryEntryID": identity.value, "IOUserClientCreator": creator,
+                                                 "AppUsage": self.property(child, "AppUsage"),
+                                                 "accumulatedGPUTime": self.property(child, "accumulatedGPUTime")})
+                            row["IORegistryEntryChildren"] = rows
+                result.append(row)
+        return result
+
+
+def mac_text(value):
+    return value.rstrip(b"\0").decode("utf-8", "replace") if isinstance(value, bytes) else value
+
+
 def mac_inventory(run):
-    profiler = command_json(run, ["/usr/sbin/system_profiler", "-json", "SPHardwareDataType", "SPDisplaysDataType"])
-    machine = next(iter(profiler.get("SPHardwareDataType", [])), {})
-    displays = [{"bus": "Metal", "vendor": str(g.get("spdisplays_vendor", "")),
-                 "name": g.get("sppci_model") or g.get("_name", "Graphics adapter")}
-                for g in profiler.get("SPDisplaysDataType", [])]
+    registry = None
+    try:
+        registry = MacRegistry()
+        machine = next(iter(registry.snapshot("IOPlatformExpertDevice", clients=False)), {})
+        chip, board = mac_sysctl("machdep.cpu.brand_string"), mac_sysctl("hw.model")
+        displays = [{"bus": "Metal", "vendor": "Apple" if str(mac_text(g.get("model"))).startswith("Apple") else "",
+                     "name": mac_text(g.get("model")) or g["IORegistryEntryName"]}
+                    for g in registry.snapshot(clients=False)]
+        identity = {"model": registry.product_name() or mac_text(machine.get("product-name")) or board or "Mac",
+                    "board": board or "", "cpu_model": chip or platform.machine(),
+                    "sockets": mac_sysctl("hw.packages") or 1}
+    except (OSError, AttributeError):
+        profiler = command_json(run, ["/usr/sbin/system_profiler", "-json", "SPHardwareDataType", "SPDisplaysDataType"])
+        machine = next(iter(profiler.get("SPHardwareDataType", [])), {})
+        displays = [{"bus": "Metal", "vendor": str(g.get("spdisplays_vendor", "")),
+                     "name": g.get("sppci_model") or g.get("_name", "Graphics adapter")}
+                    for g in profiler.get("SPDisplaysDataType", [])]
+        identity = {"model": machine.get("machine_name", ""), "board": machine.get("machine_model", ""),
+                    "cpu_model": machine.get("chip_type") or machine.get("cpu_type") or platform.machine(),
+                    "sockets": machine.get("number_processors", "?")}
+    finally:
+        if registry is not None:
+            registry.close()
     partitions = plist(run, ["/usr/sbin/diskutil", "list", "-plist", "physical"], {})
     disks = [{"device": "/dev/" + d["DeviceIdentifier"], "model": "", "kind": "Disk",
               "transport": "", "size_bytes": d.get("Size", 0)}
              for d in partitions.get("AllDisksAndPartitions", []) if "DeviceIdentifier" in d]
     return {"os": "macOS " + platform.mac_ver()[0], "manufacturer": "Apple",
-            "model": machine.get("machine_name", ""), "board": machine.get("machine_model", ""),
-            "cpu_model": machine.get("chip_type") or machine.get("cpu_type") or platform.machine(),
-            "sockets": machine.get("number_processors", "?"), "disks": disks, "display_devices": displays}
+            **identity, "disks": disks, "display_devices": displays}
 
 
 def windows_inventory(run):
@@ -121,35 +276,61 @@ def gpu_process(device, pid, activity, allocation, kind, **extra):
 class MacGPU:
     backend = "IOKit"
 
-    def __init__(self, run, displays):
+    def __init__(self, run, displays, *, native=False, memory_total=None):
         self.run = run
         self.displays = displays
         self.previous = {}
         self.timestamp = None
+        self.memory_total = memory_total
+        self.registry = None
+        if native:
+            try:
+                self.registry = MacRegistry()
+            except (OSError, AttributeError):
+                pass
 
     def close(self):
-        pass
+        if self.registry is not None:
+            self.registry.close()
+            self.registry = None
 
     def snapshot(self):
         # The IOService tree associates each client with its physical adapter.
-        adapters = plist(self.run, ["/usr/sbin/ioreg", "-a", "-l", "-r", "-d", "2", "-c", "IOAccelerator"], [])
+        try:
+            adapters = self.registry.snapshot() if self.registry is not None else None
+        except OSError:
+            self.close()
+            adapters = None
+        if adapters is None:
+            adapters = plist(self.run, ["/usr/sbin/ioreg", "-a", "-l", "-r", "-d", "2", "-c", "IOAccelerator"], [])
         devices, processes, clients = [], [], {}
         stamp = time.monotonic_ns()
         interval = stamp - self.timestamp if self.timestamp is not None else 0
         for index, adapter in enumerate(adapters):
+            if not isinstance(adapter, dict):
+                continue
             identity = str(adapter.get("IORegistryEntryID", index))
-            model = self.displays[index]["name"] if len(self.displays) == len(adapters) else (adapter.get("IORegistryEntryName") or "Metal GPU")
+            model = mac_text(adapter.get("model")) or (self.displays[index]["name"] if len(self.displays) == len(adapters)
+                                                       else (adapter.get("IORegistryEntryName") or "Metal GPU"))
             stats = adapter.get("PerformanceStatistics") or {}
+            if not isinstance(stats, dict):
+                stats = {}
             used = reading(stats, "vramUsedBytes")
             free = reading(stats, "vramFreeBytes")
-            shared = reading(stats, "Alloc system memory", "In use system memory") if used is None else None
+            # Alloc system memory is a reservation counter, often far larger than
+            # resident GPU memory. Missing in-use data must remain unavailable.
+            shared = reading(stats, "In use system memory") if used is None else None
+            unified = model.startswith("Apple") and used is None
             device = gpu_device(index, identity, model, self.backend,
                                 reading(stats, "Device Utilization %", "GPU Core Utilization"),
                                 used + free if used is not None and free is not None else None,
-                                used, shared_memory_bytes=shared)
+                                used, shared_memory_bytes=shared, memory_kind="unified" if unified else "dedicated",
+                                unified_memory_total_bytes=self.memory_total if unified else None)
             devices.append(device)
             activity = defaultdict(float)
             for entry in adapter.get("IORegistryEntryChildren", []):
+                if not isinstance(entry, dict):
+                    continue
                 match = re.match(r"^pid\s+(\d+),", str(entry.get("IOUserClientCreator", "")))
                 client = entry.get("IORegistryEntryID")
                 if match is None or client is None:
@@ -174,6 +355,8 @@ class MacGPU:
         if not devices:
             return [], [], ["IOKit GPU metrics are unavailable on this Mac."]
         notes = ["macOS does not expose per-process GPU memory here. Metal client activity depends on the driver and permissions."]
+        if any(d["memory_kind"] == "unified" for d in devices):
+            notes.append("Apple Silicon GPU memory is shared with the CPU. The total is physical RAM, not dedicated VRAM or a GPU allocation limit.")
         if not clients:
             notes.append("No measurable GPU clients exposed by IOKit.")
         return devices, processes, notes

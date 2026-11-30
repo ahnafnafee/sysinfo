@@ -8,7 +8,19 @@ fail() {
 
 cleanup() {
     if [ -n "$pending" ]; then rm -f -- "$pending"; fi
+    if [ -n "$pending_release" ] && [ "$(readlink "$prefix/bin/sysinfo" 2>/dev/null || true)" != "$pending_release/sysinfo" ]; then
+        rm -rf -- "$pending_release"
+    fi
     rm -rf -- "$stage"
+}
+
+verify_binary() {
+    if ! installed_version=$("$1" --version) || [ "$installed_version" != "sysinfo $version" ]; then
+        if [ "$platform" = linux ]; then
+            fail 'the executable failed its version check (Linux builds require glibc 2.35 or later)'
+        fi
+        fail 'the executable failed its version check'
+    fi
 }
 
 main() {
@@ -67,6 +79,7 @@ main() {
     archive="$package.tar.gz"
     stage=$(mktemp -d "${TMPDIR:-/tmp}/sysinfo-install.XXXXXXXX")
     pending=
+    pending_release=
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     curl -fsSL --retry 3 "$releases/download/$version/SHA256SUMS" -o "$stage/SHA256SUMS"
@@ -84,11 +97,11 @@ main() {
 
     tar -xzf "$stage/$archive" -C "$stage" --no-same-owner
     extracted="$stage/$package"
-    if ! installed_version=$("$extracted/sysinfo" --version) || [ "$installed_version" != "sysinfo $version" ]; then
-        if [ "$platform" = linux ]; then
-            fail 'the executable failed its version check (Linux builds require glibc 2.35 or later)'
-        fi
-        fail 'the executable failed its version check'
+    bundled_runtime=false
+    if [ "$platform" = macos ] && [ -d "$extracted/sysinfo-runtime-$version" ]; then
+        bundled_runtime=true
+    else
+        verify_binary "$extracted/sysinfo"
     fi
 
     share="$prefix/share/sysinfo"
@@ -97,9 +110,24 @@ main() {
     install -m 0644 "$extracted/LICENSE" "$share/LICENSE"
     cp -R "$extracted/third-party-licenses/." "$share/third-party-licenses/"
     pending=$(mktemp "$prefix/bin/.sysinfo.XXXXXXXX")
-    install -m 0755 "$extracted/sysinfo" "$pending"
+    if [ "$bundled_runtime" = true ]; then
+        # Keep the bundled interpreter on disk instead of unpacking it on every
+        # launch. A new directory preserves runtimes used by running dashboards.
+        install -d "$share/releases"
+        pending_release=$(mktemp -d "$share/releases/$package.XXXXXXXX")
+        cp -R "$extracted/." "$pending_release/"
+        chmod -R a+rX "$pending_release"
+        # Validate the installed runtime before switching launchers. This also
+        # lets macOS verify its libraries once during installation.
+        verify_binary "$pending_release/sysinfo"
+        ln -sf "$pending_release/sysinfo" "$pending"
+    else
+        # Also supports older, single-file macOS release archives.
+        install -m 0755 "$extracted/sysinfo" "$pending"
+    fi
     mv -f -- "$pending" "$prefix/bin/sysinfo"
     pending=
+    pending_release=
     printf 'Installed sysinfo %s to %s\n' "$version" "$prefix/bin/sysinfo"
     case ":${PATH:-}:" in
         *":$prefix/bin:"*) ;;

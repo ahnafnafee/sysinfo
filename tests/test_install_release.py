@@ -1,10 +1,12 @@
 """Exercise the piped Unix installer using local release archives."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
@@ -53,13 +55,18 @@ esac
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n", encoding="utf-8")
         path.chmod(0o755)
 
-    def archive(self, platform="macos", arch="arm64", *, version="v0.1.2"):
+    def archive(self, platform="macos", arch="arm64", *, version="v0.1.2", runtime=False):
         name = f"sysinfo-v0.1.2-{platform}-{arch}"
         package = self.root / name
         package.mkdir()
         binary = package / "sysinfo"
         binary.write_text(f"#!/bin/sh\nprintf 'sysinfo {version}\\n'\n", encoding="utf-8")
         binary.chmod(0o755)
+        if runtime:
+            bundled = package / "sysinfo-runtime-v0.1.2"
+            bundled.mkdir()
+            (bundled / "runtime.dat").write_bytes(b"bundled runtime")
+            (bundled / "runtime-link").symlink_to("runtime.dat")
         (package / "LICENSE").write_text("app license", encoding="utf-8")
         notices = package / "third-party-licenses"
         notices.mkdir()
@@ -110,6 +117,76 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("checksum did not match", result.stderr)
         self.assertEqual(installed.read_text(), "previous executable")
+
+    def test_macos_bundled_runtime_install_and_reinstall(self):
+        self.archive(runtime=True)
+        installed = self.prefix / "bin/sysinfo"
+        installed.parent.mkdir(parents=True)
+        installed.write_text("old single-file installation")
+        previous = None
+        for _ in range(2):
+            result = self.run_installer("--version", "v0.1.2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(installed.is_symlink())
+            target = installed.resolve()
+            runtime = target.parent / "sysinfo-runtime-v0.1.2"
+            self.assertEqual((runtime / "runtime-link").read_bytes(), b"bundled runtime")
+            self.assertTrue((runtime / "runtime-link").is_symlink())
+            self.assertEqual(subprocess.check_output([str(installed)], text=True), "sysinfo v0.1.2\n")
+            if previous is not None:
+                self.assertNotEqual(previous, target)
+                self.assertTrue(previous.exists(), "Running dashboards still need their previous runtime")
+            previous = target
+
+    def test_failed_macos_publication_removes_partial_runtime(self):
+        self.archive(runtime=True)
+        self.script("mv", "exit 1")
+        result = self.run_installer("--version", "v0.1.2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list((self.prefix / "share/sysinfo/releases").iterdir()), [])
+        self.assertFalse(list((self.prefix / "bin").iterdir()))
+
+    def test_interrupt_after_publication_preserves_active_runtime(self):
+        self.archive(runtime=True)
+        self.script("mv", '/bin/mv "$@"\nkill -TERM "$PPID"')
+        result = self.run_installer("--version", "v0.1.2")
+        self.assertNotEqual(result.returncode, 0)
+        installed = self.prefix / "bin/sysinfo"
+        self.assertTrue(installed.is_symlink())
+        self.assertTrue(installed.resolve().is_file())
+        self.assertEqual(subprocess.check_output([str(installed)], text=True), "sysinfo v0.1.2\n")
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("SYSINFO_TEST_MACOS_ARCHIVE"),
+                         "A built macOS archive is supplied by release CI")
+    def test_native_macos_archive(self):
+        source = Path(os.environ["SYSINFO_TEST_MACOS_ARCHIVE"]).resolve()
+        tag = source.name.split("-")[1]
+        self.env["TEST_MACHINE"] = "arm64" if source.name.endswith("-arm64.tar.gz") else "x86_64"
+        shutil.copy2(source, self.assets / source.name)
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        (self.assets / "SHA256SUMS").write_text(f"{digest}  {source.name}\n")
+        installed = self.prefix / "bin/sysinfo"
+        installed.parent.mkdir(parents=True)
+        installed.write_text("old single-file installation")
+        for _ in range(2):
+            result = self.run_installer("--version", tag)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(installed.is_symlink())
+            self.assertEqual(subprocess.check_output([str(installed), "--version"], text=True).strip(),
+                             f"sysinfo {tag}")
+        snapshot = subprocess.check_output([str(installed), "--no-cache", "--json"], text=True, timeout=30)
+        self.assertGreater(json.loads(snapshot)["memory"]["total_bytes"], 0)
+
+    def test_invalid_macos_runtime_preserves_previous_install(self):
+        self.archive(runtime=True, version="v0.0.0")
+        installed = self.prefix / "bin/sysinfo"
+        installed.parent.mkdir(parents=True)
+        installed.write_text("previous executable")
+        result = self.run_installer("--version", "v0.1.2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("version check", result.stderr)
+        self.assertEqual(installed.read_text(), "previous executable")
+        self.assertEqual(list((self.prefix / "share/sysinfo/releases").iterdir()), [])
 
     def test_version_failure_does_not_install(self):
         self.archive(version="v0.0.0")

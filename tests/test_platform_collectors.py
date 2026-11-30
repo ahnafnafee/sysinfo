@@ -1,6 +1,8 @@
 """Check collector decoding and platform-specific keyboard controls."""
 
 import ctypes as C
+from contextlib import redirect_stdout
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -9,10 +11,10 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from unittest import TestCase, main, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from test_process_view import app, arguments, fixture, render
-from sysinfo_platform import (Adapter, AdapterLuid, DisplayAdapterName, KeyEvent, MacGPU, WindowsProcesses,
+from sysinfo_platform import (Adapter, AdapterLuid, DisplayAdapterName, KeyEvent, MacGPU, MacRegistry, WindowsProcesses,
                               gpu_instances, virtual_display, windows_gpu_sample, windows_key)
 
 
@@ -138,8 +140,138 @@ assert restored.value == original.value
 
 
 class MacTests(TestCase):
+    @skipUnless(os.name != "nt", "macOS sampler initialization")
+    def test_users_snapshot_keeps_gpu_collection(self):
+        for sections, expected in ((["users"], True), (["gpu"], True), (["cpu"], False)):
+            with self.subTest(sections=sections):
+                reader = Mock()
+                psutil = Mock()
+                psutil.process_iter.return_value = []
+                with patch.object(app.sys, "platform", "darwin"), patch.object(app, "psutil", psutil), \
+                     patch.object(app, "MacGPU", return_value=reader):
+                    sampler = app.Sampler({"display_devices": []}, short_sections=sections)
+                self.assertEqual(sampler.collect_gpu, expected)
+                self.assertEqual(reader.snapshot.call_count, int(expected))
+
+    @skipUnless(os.name != "nt", "macOS snapshot defaults")
+    def test_macos_snapshot_sampling_and_complete_json(self):
+        for flags, expected_interval, expected_sections in ((["gpu"], 0.2, ["gpu"]),
+                                                          (["gpu", "-i", "1.5"], 1.5, ["gpu"]),
+                                                          (["gpu", "--json"], 0.2, None)):
+            with self.subTest(flags=flags):
+                sampler = Mock()
+                sampler.sample.return_value = fixture()
+                cache = Mock()
+                cache.load.return_value = (fixture()["system"], 0)
+                with patch.object(app.sys, "platform", "darwin"), \
+                     patch.object(app.sys, "argv", ["sysinfo", *flags]), \
+                     patch.object(app, "Sampler", return_value=sampler) as factory, \
+                     patch.object(app, "SnapshotCache", return_value=cache), \
+                     patch.object(app, "Console"), patch.object(app, "view"), redirect_stdout(io.StringIO()):
+                    app.main()
+                self.assertEqual(factory.call_args.kwargs["short_sections"], expected_sections)
+                sampler.sample.assert_called_once_with(expected_interval)
+                sampler.gpu.close.assert_called_once()
+
+    def test_native_inventory_avoids_system_profiler(self):
+        from sysinfo_platform import mac_inventory
+        registry = Mock()
+        registry.snapshot.side_effect = [[{"model": b"Mac15,14\0"}], [{"model": "Apple M3 Ultra"}]]
+        registry.product_name.return_value = "Mac Studio (2025)"
+        values = {"machdep.cpu.brand_string": "Apple M3 Ultra", "hw.model": "Mac15,14", "hw.packages": 1}
+        run = Mock(return_value=(plistlib.dumps({"AllDisksAndPartitions": []}).decode(), None))
+        with patch("sysinfo_platform.MacRegistry", return_value=registry), \
+             patch("sysinfo_platform.mac_sysctl", side_effect=values.get):
+            data = mac_inventory(run)
+        self.assertEqual(data["cpu_model"], "Apple M3 Ultra")
+        self.assertEqual(data["model"], "Mac Studio (2025)")
+        self.assertEqual(data["display_devices"][0]["name"], "Apple M3 Ultra")
+        self.assertEqual(run.call_args.args[0][0], "/usr/sbin/diskutil")
+        self.assertEqual(run.call_count, 1)
+        registry.close.assert_called_once()
+
+    def test_native_registry_releases_resources_on_error(self):
+        registry = MacRegistry.__new__(MacRegistry)
+        registry.io = Mock()
+        registry.io.IOIteratorNext.side_effect = [11, 12, 0]
+        with self.assertRaisesRegex(RuntimeError, "test failure"):
+            with registry.entries(10) as entries:
+                self.assertEqual(entries, [11, 12])
+                raise RuntimeError("test failure")
+        self.assertEqual(registry.io.IOObjectRelease.call_args_list, [call(11), call(12), call(10)])
+
+        registry.keys = {"test": 20}
+        registry.io.IORegistryEntryCreateCFProperty.return_value = 21
+        registry.cf = Mock()
+        registry.cf.CFPropertyListCreateData.return_value = 22
+        raw = C.create_string_buffer(b"invalid plist")
+        registry.cf.CFDataGetLength.return_value = len(raw)
+        registry.cf.CFDataGetBytePtr.return_value = C.addressof(raw)
+        self.assertIsNone(registry.property(11, "test"))
+        self.assertEqual(registry.cf.CFRelease.call_args_list, [call(22), call(21)])
+        registry.close()
+        self.assertEqual(registry.keys, {})
+        self.assertEqual(registry.cf.CFRelease.call_args_list[-1], call(20))
+
+    def test_native_gpu_failure_falls_back_to_ioreg(self):
+        registry = Mock()
+        registry.snapshot.side_effect = OSError("unavailable")
+        run = Mock(return_value=(plistlib.dumps([]).decode(), None))
+        with patch("sysinfo_platform.MacRegistry", return_value=registry):
+            reader = MacGPU(run, [], native=True)
+            reader.snapshot()
+        registry.close.assert_called_once()
+        self.assertEqual(run.call_args.args[0][0], "/usr/sbin/ioreg")
+        reader.close()
+        registry.close.assert_called_once()
+
+    def test_unified_memory_never_uses_reservations_as_usage(self):
+        for stats, expected in (({"Alloc system memory": 80 << 30, "In use system memory": 3 << 30}, 3 << 30),
+                                ({"Alloc system memory": 80 << 30}, None),
+                                ({"In use system memory": 0, "Alloc system memory": 80 << 30}, 0),
+                                ({"In use system memory": -1}, None)):
+            with self.subTest(stats=stats):
+                adapter = {"model": "Apple M3 Ultra", "PerformanceStatistics": stats}
+                run = lambda _: (plistlib.dumps([adapter]).decode(), None)
+                device = MacGPU(run, [], memory_total=256 << 30).snapshot()[0][0]
+                self.assertEqual(device["shared_memory_bytes"], expected)
+                self.assertEqual(device["memory_kind"], "unified")
+                self.assertEqual(device["unified_memory_total_bytes"], 256 << 30)
+                self.assertIsNone(device["vram_total_bytes"])
+                self.assertIsNone(device["vram_used_bytes"])
+
+    def test_dedicated_mac_gpu_preserves_vram_readings(self):
+        adapter = {"model": b"AMD Radeon\0", "PerformanceStatistics": {
+            "vramUsedBytes": 2 << 30, "vramFreeBytes": 6 << 30, "In use system memory": 3 << 30}}
+        reader = MacGPU(lambda _: (plistlib.dumps([adapter]).decode(), None), [])
+        device = reader.snapshot()[0][0]
+        self.assertEqual(device["name"], "AMD Radeon")
+        self.assertEqual((device["vram_used_bytes"], device["vram_total_bytes"]), (2 << 30, 8 << 30))
+        self.assertIsNone(device["shared_memory_bytes"])
+
+    def test_unified_gpu_table_and_history_use_physical_ram(self):
+        data = fixture()
+        gpu = data["gpus"][0]
+        gpu.update(name="Apple GPU", memory_kind="unified", shared_memory_bytes=10 << 30,
+                   unified_memory_total_bytes=100 << 30, vram_total_bytes=None, vram_used_bytes=None)
+        data["gpus"] = [gpu]
+        data["gpu_processes"] = [data["gpu_processes"][0]]
+        data["gpu_processes"][0].update(vram_bytes=None, vram_percent=None)
+        args = arguments(sections=["gpu"])
+        tables = app.gpu_tables(data, args, terminal_width=120)
+        text = render(app.Group(*tables), width=120)[1]
+        self.assertIn("Unified GPU / RAM", text)
+        self.assertIn("10.0 GiB / 100.0 GiB", text)
+        self.assertNotIn("VRAM", text)
+        history = app.LiveHistory()
+        history.record(data, args)
+        self.assertEqual(history.series(("gpu", gpu["uuid"], "vram")), [10.0])
+        metrics = app.graph_metrics(data, args)
+        self.assertIn("GPU 0 unified RAM", [m["label"] for m in metrics])
+
     def test_inventory_without_cpu_frequency_api(self):
-        psutil = SimpleNamespace(cpu_count=lambda logical=True: 8 if logical else 4)
+        psutil = SimpleNamespace(cpu_count=lambda logical=True: 8 if logical else 4,
+                                 virtual_memory=lambda: SimpleNamespace(total=16 * 1024 ** 3))
         with patch.object(app, "psutil", psutil), patch.object(app.sys, "platform", "darwin"), \
              patch.object(app, "mac_inventory", return_value={"os": "macOS", "disks": [], "display_devices": []}):
             inventory = app.hardware()
@@ -148,11 +280,11 @@ class MacTests(TestCase):
 
     def test_iokit_rates_and_unified_memory(self):
         first = [{"IORegistryEntryID": 19, "PerformanceStatistics": {
-            "Device Utilization %": 24, "Alloc system memory": 4096},
+            "Device Utilization %": 24, "Alloc system memory": 409600, "In use system memory": 4096},
             "IORegistryEntryChildren": [{"IORegistryEntryID": 99, "IOUserClientCreator": "pid 9, WindowServer",
                                          "AppUsage": [{"accumulatedGPUTime": 150_000_000}]}]}]
         second = [{"IORegistryEntryID": 19, "PerformanceStatistics": {
-            "Device Utilization %": 35, "Alloc system memory": 8192},
+            "Device Utilization %": 35, "Alloc system memory": 819200, "In use system memory": 8192},
             "IORegistryEntryChildren": [{"IORegistryEntryID": 99, "IOUserClientCreator": "pid 9, WindowServer",
                                          "AppUsage": [{"accumulatedGPUTime": 450_000_000}]}]}]
         outputs = iter((first, second))

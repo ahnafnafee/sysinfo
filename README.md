@@ -53,6 +53,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Use `sh -s -- --prefix DIRECTORY` in the install pipeline to choose a different install location.
 
+On macOS, the installer keeps the bundled runtime under `~/.local/share/sysinfo/releases` and links `~/.local/bin/sysinfo` to it. This avoids unpacking Python on every launch. Keep the runtime directory with the launcher; older runtimes remain available to dashboards already running during an upgrade.
+
 ### Windows with PowerShell
 
 ```powershell
@@ -78,7 +80,7 @@ Download the archive for your OS and CPU under [latest release assets](https://g
 | Platform | Archive | Start from the extracted folder |
 | --- | --- | --- |
 | Linux | `sysinfo-vVERSION-linux-ARCH.tar.gz` | `./sysinfo --live` |
-| macOS | `sysinfo-vVERSION-macos-ARCH.tar.gz` | `./sysinfo --live` |
+| macOS | `sysinfo-vVERSION-macos-ARCH.tar.gz` | `./sysinfo --live`. Keep the adjacent runtime folder with the executable. |
 | Windows | `sysinfo-vVERSION-windows-ARCH.zip` | `.\sysinfo.exe --live` in PowerShell. Keep the adjacent runtime folder with the executable. |
 
 Use `--version` to check the executable’s release. Verify the archive using the release’s `SHA256SUMS` file. Linux builds target glibc 2.35 and later. macOS executables use ad-hoc signatures, and Windows executables are unsigned.
@@ -146,15 +148,19 @@ Graphs refresh every second by default and retain 60 samples. Set the interval w
 
 On Windows, a one-shot report measures activity during startup. Use `sysinfo -i 1` for a longer sample. Windows supplies load averages through a background counter, so one-shot reports show them as unavailable.
 
+On macOS, snapshots use a 0.2-second sampling window by default; live mode refreshes every second. Use `-i 1` for a longer snapshot sample. Hardware and GPU collectors use native macOS APIs, with command-line fallbacks when those APIs are unavailable.
+
 ## GPU metrics
 
 | Platform | Source | Device readings | Process readings |
 | --- | --- | --- | --- |
 | **Linux** | NVIDIA NVML or `nvidia-smi` | Activity, VRAM, temperature, power | Activity and VRAM on supported NVIDIA drivers |
-| **macOS** | IOKit accelerator statistics and Metal clients | Activity and dedicated or shared GPU memory where exposed | GPU activity for visible Metal clients with consecutive samples |
+| **macOS** | Native IOKit accelerator statistics and Metal clients | Activity, dedicated VRAM on supported Intel/AMD GPUs, and in-use unified GPU memory on Apple Silicon | GPU activity for visible Metal clients with consecutive samples |
 | **Windows** | WDDM performance counters and DXGI | Busiest-engine activity, dedicated VRAM, shared GPU RAM, and NVIDIA temperature and power on identifiable adapters | Engine activity, dedicated VRAM, and shared GPU RAM |
 
 GPU data depends on the driver and permissions. Linux lists other GPU hardware in inventory. Per-process GPU memory is unavailable through the macOS collector. GPU temperature and power are shown where the backend reports them. Unavailable readings display as `—`.
+
+Apple Silicon shares physical RAM between CPU and GPU. The GPU table shows the driver's **in-use GPU memory** against physical RAM, with a matching history graph. This is neither total system RAM usage nor a dedicated VRAM capacity or GPU allocation limit. Driver reservation counters are excluded. JSON retains `null` for dedicated VRAM and exposes GPU usage as `shared_memory_bytes`, with `memory_kind: "unified"` and `unified_memory_total_bytes` for the physical RAM denominator. If the driver does not expose in-use memory, usage stays unavailable.
 
 <details>
 <summary><strong>Metric definitions and caching</strong></summary>

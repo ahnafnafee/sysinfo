@@ -107,6 +107,11 @@ jobs:
           cat install-release.sh | sh -s -- --prefix "$prefix"
           cat install-release.sh | sh -s -- --prefix "$prefix" --version "$tag"
           test "$("$prefix/bin/sysinfo" --version)" = "sysinfo $tag"
+      - name: Test bundled macOS runtime installation and upgrade
+        if: matrix.os == 'macos'
+        env:
+          SYSINFO_TEST_MACOS_ARCHIVE: packages/sysinfo-${{ needs.plan.outputs.tag }}-macos-${{ matrix.arch }}.tar.gz
+        run: python tests/test_install_release.py UnixReleaseInstallerTests.test_native_macos_archive -v
       - name: Test PowerShell release installation
         if: matrix.os == 'windows'
         shell: pwsh

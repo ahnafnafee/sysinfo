@@ -84,7 +84,7 @@ def build(tag, os_name, arch, output):
         entry = work / "sysinfo.py"
         shutil.copy2(ROOT / "sysinfo", entry)
         (work / "sysinfo_build_version.py").write_text(f"VERSION = {tag!r}\n", encoding="utf-8")
-        layout = ["--onedir", "--contents-directory", f"sysinfo-runtime-{tag}"] if os_name == "windows" else ["--onefile"]
+        layout = ["--onedir", "--contents-directory", f"sysinfo-runtime-{tag}"] if os_name in {"windows", "macos"} else ["--onefile"]
         subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", *layout, "--console",
                         "--noupx", "--name", "sysinfo", "--paths", str(ROOT), "--paths", str(work),
                         "--distpath", str(work / "dist"), "--specpath", str(work), "--workpath", str(work / "build"),
@@ -92,7 +92,7 @@ def build(tag, os_name, arch, output):
         name = "sysinfo.exe" if os_name == "windows" else "sysinfo"
         package = work / archive_root
         binary = package / name
-        if os_name == "windows":
+        if os_name in {"windows", "macos"}:
             (work / "dist" / "sysinfo").rename(package)
         else:
             package.mkdir()
