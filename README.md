@@ -36,6 +36,26 @@
 
 ## Install
 
+### Windows with PowerShell
+
+```powershell
+& ([scriptblock]::Create((irm 'https://github.com/ahnafnafee/sysinfo/releases/latest/download/install-sysinfo.ps1')))
+sysinfo --live
+```
+
+This runs the installer from the latest immutable release. It selects the native Windows archive, checks its SHA-256 digest against GitHub’s release metadata, and installs under `%LOCALAPPDATA%\sysinfo` with `sysinfo` on your user `PATH`. Run it again to upgrade.
+
+### macOS with Homebrew
+
+```bash
+brew install ahnafnafee/sysinfo/sysinfo
+sysinfo --live
+```
+
+The tap uses the signed macOS release archive for your CPU. Run `brew upgrade sysinfo` to update. [Homebrew tap](https://github.com/ahnafnafee/homebrew-sysinfo)
+
+### Manual download
+
 Download the archive for your OS and CPU under [latest release assets](https://github.com/ahnafnafee/sysinfo/releases/latest). Linux, macOS, and Windows each have **x64** and **ARM64** builds. The executable bundles Python and its dependencies.
 
 | Platform | Archive | Start from the extracted folder |
@@ -142,7 +162,7 @@ GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Wi
 
 Each update to `main` that passes CI publishes a GitHub release with six platform archives, SHA-256 checksums, source archives, and release notes grouped by change type. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version. Use a `Release-Note:` line in the commit body to add a user-facing detail.
 
-Starting with `v0.1.3`, GitHub signs an immutable release attestation covering the tag, commit, and uploaded files. Each release also includes a signed Sigstore build provenance bundle for the six archives and `SHA256SUMS`.
+Starting with `v0.1.3`, GitHub signs an immutable release attestation covering the tag, commit, and uploaded files. Each release also includes a signed Sigstore build provenance bundle for the platform archives, the Windows installer when included, and `SHA256SUMS`.
 
 ```bash
 gh release verify --repo ahnafnafee/sysinfo

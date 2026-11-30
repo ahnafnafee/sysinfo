@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 
 INITIAL_VERSION = (0, 1, 0)
+WINDOWS_INSTALLER = "install-sysinfo.ps1"
 TARGET_RUNNERS = {
     ("linux", "x64"): "ubuntu-22.04",
     ("linux", "arm64"): "ubuntu-22.04-arm",
@@ -119,15 +120,16 @@ def write_plan():
 
 def package_files(directory, tag, *, verify=False):
     files = [directory / archive_name(tag, os_name, arch) for os_name, arch in TARGET_RUNNERS]
+    files.append(directory / WINDOWS_INSTALLER)
     missing = [path.name for path in files if not path.is_file() or not path.stat().st_size]
     if missing:
-        raise SystemExit("Missing release archives: " + ", ".join(missing))
+        raise SystemExit("Missing release assets: " + ", ".join(missing))
     checksums = directory / "SHA256SUMS"
     lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in sorted(files)]
     manifest = "".join(lines).encode("utf-8")
     if verify:
         if not checksums.is_file() or checksums.read_bytes() != manifest:
-            raise SystemExit("Release archives changed after the checksums were prepared.")
+            raise SystemExit("Release assets changed after the checksums were prepared.")
     else:
         checksums.write_bytes(manifest)
     return [*files, checksums]
@@ -165,7 +167,12 @@ def release_notes(tag, previous_tag, repository_url, commits):
         links = [f"[{arch}]({download}/{archive_name(tag, os_name, arch)})" for arch in ("x64", "arm64")]
         lines.append(f"| {platform_name} | {' | '.join(links)} |")
     repo = repository_url.removeprefix(os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/")
-    lines.extend(("", "## Verification", "",
+    lines.extend(("", "## Install from the terminal", "", "On Windows, run in PowerShell:", "",
+                  "```powershell",
+                  f"& ([scriptblock]::Create((irm '{download}/{WINDOWS_INSTALLER}')))",
+                  "```", "", "On macOS, install the latest version from the Homebrew tap:", "",
+                  "```bash", "brew install ahnafnafee/sysinfo/sysinfo", "```",
+                  "", "## Verification", "",
                   "GitHub signs the release attestation for the tag, commit, and uploaded files.",
                   "", "```bash", f"gh release verify {tag} --repo {repo}", "```", "",
                   f"[SHA-256 checksums]({download}/SHA256SUMS) · "
@@ -243,6 +250,8 @@ def main():
     elif not STABLE_TAG.fullmatch(args.tag):
         parser.error("expected a stable release tag")
     elif args.command == "prepare":
+        installer = Path(__file__).resolve().parents[2] / "install-release.ps1"
+        shutil.copyfile(installer, args.assets / WINDOWS_INSTALLER)
         package_files(args.assets, args.tag)
     else:
         publish(args.tag, args.assets, args.bundle)

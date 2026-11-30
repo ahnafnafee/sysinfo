@@ -29,13 +29,15 @@ class ReleaseAssetTests(unittest.TestCase):
         tag = "v0.1.2"
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            with self.assertRaisesRegex(SystemExit, "Missing release archives"):
+            with self.assertRaisesRegex(SystemExit, "Missing release assets"):
                 release["package_files"](directory, tag)
             for os_name, arch in release["TARGET_RUNNERS"]:
                 filename = release["archive_name"](tag, os_name, arch)
                 (directory / filename).write_bytes(filename.encode())
+            installer = release["WINDOWS_INSTALLER"]
+            (directory / installer).write_bytes(installer.encode())
             archives = release["package_files"](directory, tag)
-            self.assertEqual(len(archives), 7)
+            self.assertEqual(len(archives), 8)
             lines = (directory / "SHA256SUMS").read_text().splitlines()
             self.assertEqual({line.split("  ", 1)[1] for line in lines}, {f.name for f in archives[:-1]})
             for line in lines:
@@ -63,6 +65,8 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn(f"{repo}/commit/{sha}", notes)
         self.assertIn(f"{repo}/releases/download/v0.1.3/sysinfo-v0.1.3-windows-arm64.zip", notes)
         self.assertIn("gh release verify v0.1.3 --repo ahnafnafee/sysinfo", notes)
+        self.assertIn(f"{repo}/releases/download/v0.1.3/install-sysinfo.ps1", notes)
+        self.assertIn("brew install ahnafnafee/sysinfo/sysinfo", notes)
         self.assertIn(f"{repo}/compare/v0.1.2...v0.1.3", notes)
 
 
