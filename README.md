@@ -1,29 +1,43 @@
-<h1 align="center">sysinfo</h1>
+<div align="center">
+  <img src="assets/sysinfo.png" width="104" height="104" alt="">
+  <h1>sysinfo</h1>
+  <p><strong>See what’s using your machine.</strong><br>
+  A live terminal dashboard for CPU, memory, GPU, disk, and network activity.</p>
+  <p>
+    <a href="#install"><img alt="Linux" src="https://img.shields.io/badge/Linux-FCC624?style=flat-square&logo=linux&logoColor=242424"></a>
+    <a href="#install"><img alt="macOS" src="https://img.shields.io/badge/macOS-292930?style=flat-square&logo=apple&logoColor=white"></a>
+    <a href="#install"><img alt="Windows" src="https://img.shields.io/badge/Windows-0078D4?style=flat-square"></a>
+    <a href="https://github.com/ahnafnafee/sysinfo/actions/workflows/verify.yml"><img alt="Verify workflow" src="https://github.com/ahnafnafee/sysinfo/actions/workflows/verify.yml/badge.svg"></a>
+  </p>
+  <p>
+    <a href="#install"><strong>Get started</strong></a> &nbsp;·&nbsp;
+    <a href="#features">Features</a> &nbsp;·&nbsp;
+    <a href="#keyboard-controls">Keyboard controls</a> &nbsp;·&nbsp;
+    <a href="#gpu-metrics">GPU support</a>
+  </p>
+  <a href="assets/dashboard.webp"><img src="assets/dashboard.webp" width="100%" alt="Actual sysinfo live terminal dashboard with CPU, RAM, and GPU history, NVIDIA device totals, and owner-colored process rows"></a>
+  <p><sub><code>sysinfo --live</code> captured on Linux. Host and process identifiers are anonymized.</sub></p>
+</div>
 
-<p align="center"><strong>A live Linux system dashboard for your terminal.</strong></p>
-<p align="center">See what’s using your CPU, RAM, and NVIDIA GPUs, down to the process and its owner.</p>
+## Features
 
-<p align="center">
-  <img alt="Platform: Linux" src="https://img.shields.io/badge/Platform-Linux-191f31?style=flat-square">
-  <img alt="Python 3.9 or newer" src="https://img.shields.io/badge/Python-3.9%2B-5549b7?style=flat-square">
-  <img alt="NVIDIA GPU metrics" src="https://img.shields.io/badge/GPU-NVIDIA-274e47?style=flat-square">
-</p>
+<table>
+  <tr>
+    <td width="50%"><strong>📈 Follow the load</strong><br>Watch live history for CPU, RAM, GPU, disk, and network activity. Switch views with a keystroke.</td>
+    <td width="50%"><strong>🔎 Find the process</strong><br>Trace resource use to a PID and its color-coded owner. Scroll for the executable, arguments, state, and thread count.</td>
+  </tr>
+  <tr>
+    <td width="50%"><strong>⚡ Inspect your GPU</strong><br>Compare device activity and memory in the GPU view. See which processes and users account for the usage where the driver reports it.</td>
+    <td width="50%"><strong>📦 Take a snapshot</strong><br>Read hardware inventory and process details in the terminal, or export the entire snapshot as JSON.</td>
+  </tr>
+</table>
 
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#live-dashboard">Keyboard controls</a> ·
-  <a href="#snapshots-and-json">CLI examples</a>
-</p>
+## Install
 
-<p align="center">
-  <a href="assets/dashboard.webp"><img width="100%" src="assets/dashboard.webp" alt="sysinfo live dashboard with CPU and RAM history graphs, two NVIDIA GPUs, and process tables with color-coded owners"></a><br>
-  <sub>Live dashboard rendered with sample workstation data.</sub>
-</p>
+You’ll need **Python 3.9 or newer** and either **pip** or **uv**. The installers keep dependencies in their own directory and require no administrator privileges for a user install.
 
-## Quick start
-
-Use Linux with Python 3.9 or newer at `/usr/bin/python3` and either `uv` or `python3-pip`.
+<details open>
+<summary><strong>Linux and macOS</strong></summary>
 
 ```bash
 git clone https://github.com/ahnafnafee/sysinfo.git
@@ -32,26 +46,40 @@ cd sysinfo
 sysinfo --live
 ```
 
-The default installer puts `sysinfo` in `~/.local/bin`. Add that directory to your `PATH` if needed, or run `~/.local/bin/sysinfo --live` directly. Dependencies go in `~/.local/share/sysinfo/vendor` so system Python packages are unaffected. Use `./install.sh --prefix DIRECTORY` for a custom location or `sudo ./install.sh --system` to install in `/usr/bin` for all users.
+Add `~/.local/bin` to `PATH` if needed, or run `~/.local/bin/sysinfo --live`. Linux uses `/usr/bin/python3`. macOS uses the `python3` selected during install. Use `./install.sh --prefix DIRECTORY` for a custom install. Linux also supports `sudo ./install.sh --system`.
 
-`lscpu`, `lsblk`, and `lspci` provide additional hardware details. NVIDIA GPU metrics require the NVIDIA driver.
+</details>
 
-## Features
+<details open>
+<summary><strong>Windows PowerShell</strong></summary>
 
-| | |
-| --- | --- |
-| **Live resource graphs**<br>Watch CPU, memory, GPU, storage, and network activity in a keyboard-driven dashboard. Smaller terminals use sparklines. | **Process ownership**<br>Find the processes using the most resources and see who owns them. Owners keep the same colors across views. |
-| **NVIDIA utilization and VRAM**<br>See device activity and per-process GPU memory with native NVML sampling and an `nvidia-smi` fallback. | **Snapshots and JSON**<br>Get a compact overview, inspect hardware and full process commands, or export a machine snapshot for scripts. |
-
-## Live dashboard
-
-```bash
-sysinfo --live                     # CPU, RAM, and GPU overview
-sysinfo gpu --live -i 0.5          # GPU view, refreshed twice a second
-sysinfo cpu,ram --live --history 120
+```powershell
+git clone https://github.com/ahnafnafee/sysinfo.git
+cd sysinfo
+.\install.ps1 -AddToPath
+sysinfo --live
 ```
 
-The default refresh is one second, with a minimum of 0.2 seconds. Graphs retain 60 samples by default and keep their history as you switch views. `--watch`, `-w`, and `--tui` also start the dashboard.
+The default install is under `%LOCALAPPDATA%\sysinfo`. Use `-Prefix DIRECTORY` for a custom location. Use Windows Terminal or another terminal with virtual-terminal support for the live dashboard.
+
+</details>
+
+## Use sysinfo
+
+```text
+sysinfo                           Short hardware and resource snapshot
+sysinfo --full                    Detailed inventory, process paths, commands
+sysinfo gpu --live                Live GPU view
+sysinfo cpu,ram --live -i 0.5     CPU and RAM, refreshed twice per second
+sysinfo users --full              Resource usage grouped by process owner
+sysinfo gpu --user OWNER          GPU process and owner tables for one account
+sysinfo storage,network --full    Disk space and network interfaces
+sysinfo --json                    Full machine snapshot for scripts
+```
+
+Sections accept commas or spaces. Use `--top N` and `--sort cpu|ram|both` to choose process leaders. Full snapshots wrap executable paths and command arguments. `--no-bars` keeps percentage values, `--no-color` disables color, and `--plain` uses ASCII.
+
+### Keyboard controls
 
 | Key | Action |
 | --- | --- |
@@ -60,42 +88,38 @@ The default refresh is one second, with a minimum of 0.2 seconds. Graphs retain 
 | `←` / `→` or `h` / `l` | Scroll the focused process table |
 | `Shift` + `←` / `→` | Scroll 32 columns at a time |
 | `Home` / `End` | Jump to the first or last column (`0` also goes home) |
-| `Tab` | Switch between process tables in the overview |
+| `Tab` | Switch process tables in the overview |
 | `q` / `Ctrl+C` | Quit and restore the terminal |
 
-Scroll right for process state, thread count, executable paths, and command arguments. Process tables remember their scroll positions as the dashboard refreshes and keep PID and owner visible where width permits.
+Graphs refresh every second by default and retain 60 samples. Set the interval with `-i` and the history length with `--history`. Smaller terminals use sparklines. PID and owner stay visible while process tables scroll where the terminal has room.
 
-## Snapshots and JSON
+## GPU metrics
 
-```bash
-sysinfo                           # Short hardware and resource overview
-sysinfo --full                    # Detailed inventory, network, and users
-sysinfo gpu --full                # GPU owners, executable paths, and arguments
-sysinfo cpu,ram --top 10          # CPU and RAM process leaders
-sysinfo gpu --user "$(id -un)"    # Filter process and owner tables
-sysinfo storage,network --full
-sysinfo --json > system.json      # Complete snapshot for other tools
-```
+| Platform | Source | Device readings | Process readings |
+| --- | --- | --- | --- |
+| **Linux** | NVIDIA NVML or `nvidia-smi` | Activity, VRAM, temperature, power | Activity and VRAM on supported NVIDIA drivers |
+| **macOS** | IOKit accelerator statistics and Metal clients | Activity and dedicated or shared GPU memory where exposed | GPU activity for visible Metal clients with consecutive samples |
+| **Windows** | WDDM performance counters and DXGI | Busiest-engine activity, dedicated VRAM, shared GPU RAM, and NVIDIA temperature and power on identifiable adapters | Engine activity, dedicated VRAM, and shared GPU RAM |
 
-Select sections with commas or spaces. Use `--sort cpu|ram|both` to choose process leaders. Full snapshots wrap executable paths and shell-quoted arguments to fit the terminal. Use `--no-bars` for numeric percentages, `--no-color` or `NO_COLOR` to disable color, and `--plain` for ASCII without color.
+GPU data depends on the driver and permissions. Linux lists other GPU hardware in inventory. macOS does not expose per-process GPU memory through this collector. GPU temperature and power are shown where the backend reports them. Unavailable readings display as `—`.
 
 <details>
 <summary><strong>Metric definitions and caching</strong></summary>
 
-- **CPU.** Percentages use the whole machine's logical CPU capacity. With `--cpu-per-core`, 100% is one logical CPU. CPU graphs always use whole-machine capacity.
+- **CPU.** Percentages use the whole machine’s logical CPU capacity. With `--cpu-per-core`, 100% is one logical CPU. CPU graphs always use whole-machine capacity.
 - **RAM.** Process memory uses resident set size (RSS) relative to physical RAM. Shared pages can appear under several processes.
-- **GPU.** GPU% is streaming multiprocessor activity, while VRAM% is allocated memory relative to device capacity. Summed process activity can overlap. Other GPU vendors appear in hardware inventory. Live GPU metrics and process attribution are available for NVIDIA. Protected process details and unsupported metrics display as unavailable.
-- **Network.** Graphs show bytes per second. Utilization percentages use the reported link speed when available.
-- **Cache.** Hardware inventory is cached for five minutes and invalidated on reboot. Live startup may briefly show a labeled recent snapshot. Use `--refresh` to bypass existing caches or `--no-cache` to disable cache reads and writes.
+- **GPU.** GPU activity and memory allocation are separate readings. Windows activity uses the busiest engine. Summed activity can overlap across processes. Shared GPU RAM is tracked separately from dedicated VRAM where available.
+- **Network.** Graphs show bytes per second. Utilization percentages use the reported link speed where available.
+- **Cache.** Hardware inventory is cached for five minutes. Live startup may briefly show a labeled recent snapshot. Use `--refresh` to bypass existing caches or `--no-cache` to disable cache reads and writes.
 
 </details>
 
 ## Development
 
-The test suite exercises terminal interaction, process scrolling, and attribution without GPU hardware. Run it from the repo root with Python 3.9 or newer.
-
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python tests/test_process_view.py
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python sysinfo --no-cache --json
 ```
+
+GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Windows. Collector tests use fixtures for GPU readings so the runners do not need a physical GPU.

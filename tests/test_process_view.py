@@ -1,6 +1,5 @@
 """Verify scrolling, attribution, and terminal interaction without GPU hardware."""
 from contextlib import nullcontext
-import fcntl
 import io
 import os
 from pathlib import Path
@@ -9,17 +8,21 @@ import select
 import struct
 import subprocess
 import sys
-import termios
 import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+if os.name != "nt":
+    import fcntl
+    import termios
 
 from rich.console import Console
 from rich.segment import Segment
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "sysinfo"
+sys.path.insert(0, str(SOURCE.parent))
 app = ModuleType("sysinfo")
 app.__file__ = str(SOURCE)
 exec(compile(SOURCE.read_text(), str(SOURCE), "exec"), app.__dict__)
@@ -338,7 +341,8 @@ class FullSnapshotTests(unittest.TestCase):
                 text = output.getvalue()
                 self.assertIn("EXECUTABLE_1001", text)
                 self.assertIn("ARGUMENT_TAIL_1001", text)
-                self.assertIn("'model with spaces.gguf'", text)
+                quote = '"' if os.name == "nt" else "'"
+                self.assertIn(f"{quote}model with spaces.gguf{quote}", text)
                 self.assertNotIn("\x1b", text)
 
 
@@ -383,6 +387,7 @@ class OwnerColorTests(unittest.TestCase):
         self.assertIn("demo-user", output.getvalue())
 
 
+@unittest.skipUnless(os.name == "posix", "Unix pseudoterminal required")
 class TerminalInteractionTests(unittest.TestCase):
     def test_scroll_switch_resize_and_terminal_restore(self):
         master, slave = os.openpty()

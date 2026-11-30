@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""A read-only Linux hardware and process dashboard using Rich and psutil.
+"""A read-only hardware and process dashboard using Rich and psutil.
 
-Uses the system Python so pyenv/virtualenv changes do not break the command.
+Installers select the interpreter used by the command.
 NVIDIA metrics: https://docs.nvidia.com/deploy/nvidia-smi/index.html
 CPU accounting: https://psutil.io/api/process.html
 """
@@ -23,12 +23,17 @@ import socket
 import subprocess
 import sys
 import tempfile
-import termios
 import time
-import tty
+
+if os.name != "nt":
+    import termios
+    import tty
 
 # Local NVIDIA bindings keep the system Python and existing Rich/psutil packages.
-_vendor = Path(__file__).resolve().parent.parent / "share/sysinfo/vendor"
+_script_path = Path(__file__).resolve()
+_vendor = _script_path.parent / "vendor"
+if not _vendor.is_dir():
+    _vendor = _script_path.parent.parent / "share/sysinfo/vendor"
 if _vendor.is_dir():
     sys.path.insert(0, str(_vendor))
 try:
@@ -45,8 +50,9 @@ try:
     from rich.segment import Segment
     from rich.table import Table
     from rich.text import Text
+    from sysinfo_platform import MacGPU, WindowsGPU, WindowsKeys, mac_inventory, windows_inventory
 except ImportError as exc:
-    print(f"sysinfo: missing {exc.name}; install python3-rich and python3-psutil", file=sys.stderr)
+    print(f"sysinfo: missing {exc.name}; run the installer or install requirements.txt", file=sys.stderr)
     raise SystemExit(1)
 
 MIB = 1024 ** 2
@@ -67,7 +73,8 @@ def run(argv, timeout=5):
     """Never use a shell; unavailable tools and permissions are nonfatal."""
     try:
         result = subprocess.run(argv, capture_output=True, text=True,
-                                timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+                                timeout=timeout, env={**os.environ, "LC_ALL": "C"},
+                                encoding="utf-8" if os.name == "nt" else None, errors="replace")
         if result.returncode:
             return None, (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
         return result.stdout, None
@@ -111,8 +118,10 @@ class SnapshotCache:
     """Private, atomic caches; resource samples are reused only during startup."""
     def __init__(self, enabled=True):
         self.enabled = enabled
-        self.directory = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "sysinfo"
-        self.boot_id = read("/proc/sys/kernel/random/boot_id")
+        default_cache = {"darwin": Path.home() / "Library" / "Caches",
+                         "win32": Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")}
+        self.directory = Path(os.environ.get("XDG_CACHE_HOME") or default_cache.get(sys.platform, Path.home() / ".cache")) / "sysinfo"
+        self.boot_id = read("/proc/sys/kernel/random/boot_id") if sys.platform.startswith("linux") else int(psutil.boot_time())
         self.last_snapshot_write = 0
 
     def load(self, name, max_age=300):
@@ -124,7 +133,11 @@ class SnapshotCache:
                 return None, None
             entry = json.loads(path.read_text())
             age = time.time() - entry["captured_at"]
-            if entry["version"] != 1 or entry["boot_id"] != self.boot_id or not 0 <= age <= max_age:
+            same_boot = entry["boot_id"] == self.boot_id
+            if os.name == "nt" and isinstance(entry["boot_id"], int):
+                # Windows estimates the boot time and may vary by one second.
+                same_boot = abs(entry["boot_id"] - self.boot_id) <= 2
+            if entry["version"] != 1 or not same_boot or not 0 <= age <= max_age:
                 return None, None
             data = entry["data"]
             if not isinstance(data, dict):
@@ -164,6 +177,15 @@ class SnapshotCache:
 
 
 def hardware():
+    inventory = {"darwin": mac_inventory, "win32": windows_inventory}.get(sys.platform)
+    if inventory:
+        frequency = psutil.cpu_freq()
+        return {"hostname": socket.gethostname(), "kernel": platform.release(),
+                "architecture": platform.machine(), "shell": os.environ.get("SHELL") or os.environ.get("COMSPEC", "unknown"),
+                "manufacturer": "", "model": "", "board": "", "sockets": "?", "numa_nodes": "?",
+                "physical_cores": psutil.cpu_count(logical=False), "logical_cpus": psutil.cpu_count() or 1,
+                "cpu_max_mhz": frequency.max if frequency else None,
+                **inventory(run)}
     raw, _ = run(["lscpu", "--json"])
     try:
         cpu = {r["field"].rstrip(":"): r["data"] for r in json.loads(raw or "{}").get("lscpu", [])}
@@ -299,6 +321,10 @@ class GpuReader:
         except pynvml.NVMLError:
             self.close()
 
+    @property
+    def backend(self):
+        return "NVML" if self.native else "nvidia-smi"
+
     def close(self):
         if self.native:
             try:
@@ -366,7 +392,12 @@ class GpuReader:
 class Sampler:
     def __init__(self, specs):
         self.specs = specs
-        self.gpu = GpuReader()
+        if sys.platform == "darwin":
+            self.gpu = MacGPU(run, specs["display_devices"])
+        elif os.name == "nt":
+            self.gpu = WindowsGPU(run, GpuReader())
+        else:
+            self.gpu = GpuReader()
         self.process_details = {}
         self.net = psutil.net_io_counters(pernic=True)
         psutil.cpu_percent(None)
@@ -403,11 +434,12 @@ class Sampler:
         for p in gpu_processes:
             identity = by_pid.get(p["pid"], {})
             p.update({k: identity.get(k) for k in ("user", "cpu_percent", "cpu_core_percent", "ram_bytes", "ram_percent")})
-            if "/" not in p["command"]:
+            if os.path.basename(p["command"]) == p["command"]:
                 try:
                     p["command"] = psutil.Process(p["pid"]).exe() or p["command"]
                 except psutil.Error:
-                    pass
+                    if identity:
+                        p["command"] = identity["name"]
         filesystems = []
         for part in psutil.disk_partitions():
             if part.device.startswith("/dev/loop") or part.fstype in {"squashfs", "tmpfs"}:
@@ -420,13 +452,20 @@ class Sampler:
             except OSError:
                 continue
         interfaces = []
-        addresses = psutil.net_if_addrs()
+        try:
+            addresses = psutil.net_if_addrs()
+            statuses = psutil.net_if_stats()
+        except OSError:
+            addresses, statuses = {}, {}
+            notes.append("Network interface details are unavailable.")
         net = psutil.net_io_counters(pernic=True)
         net_elapsed = max(0.001, time.monotonic() - self.last)
-        for name, status in psutil.net_if_stats().items():
-            if name == "lo" or not status.isup or name.startswith(("veth", "br-", "docker", "virbr")):
+        for name, status in statuses.items():
+            if not status.isup or name.startswith(("veth", "br-", "docker", "virbr")):
                 continue
             ips = [a.address for a in addresses.get(name, []) if a.family == socket.AF_INET]
+            if name in {"lo", "lo0"} or (ips and all(ip.startswith("127.") for ip in ips)):
+                continue
             current, previous = net.get(name), self.net.get(name)
             rx = max(0, current.bytes_recv - previous.bytes_recv) / net_elapsed if current and previous else None
             tx = max(0, current.bytes_sent - previous.bytes_sent) / net_elapsed if current and previous else None
@@ -438,8 +477,8 @@ class Sampler:
         self.last = now
         return {"timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
                 "sample_seconds": elapsed, "collection_ms": (now - started) * 1000,
-                "gpu_backend": "NVML" if self.gpu.native else "nvidia-smi", "system": self.specs,
-                "uptime_seconds": time.time() - psutil.boot_time(), "load_average": list(os.getloadavg()),
+                "gpu_backend": self.gpu.backend, "system": self.specs,
+                "uptime_seconds": time.time() - psutil.boot_time(), "load_average": list(psutil.getloadavg()),
                 "cpu_percent": cpu_percent,
                 "memory": {"total_bytes": vm.total, "used_bytes": vm.total - vm.available,
                            "available_bytes": vm.available, "cached_bytes": getattr(vm, "cached", 0), "percent": vm.percent},
@@ -607,7 +646,9 @@ def prepare_user_colors(data):
 
 def command_text(process):
     argv = process.get("cmdline")
-    return process_text(shlex.join(argv) if argv else None)
+    if not argv:
+        return process_text(None)
+    return process_text(subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv))
 
 
 class ProcessScroll:
@@ -696,6 +737,29 @@ class TerminalKeys:
             if key is not None:
                 keys.append(key)
         return keys
+
+
+class PosixKeys:
+    def __enter__(self):
+        self.settings = termios.tcgetattr(sys.stdin.fileno()) if sys.stdin.isatty() else None
+        if self.settings is not None:
+            tty.setcbreak(sys.stdin.fileno())
+        self.decoder = TerminalKeys()
+        return self
+
+    def __exit__(self, *exc):
+        if self.settings is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.settings)
+
+    def poll(self, timeout):
+        if self.settings is None:
+            time.sleep(timeout)
+            return []
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if not ready:
+            return []
+        data = os.read(sys.stdin.fileno(), 4096)
+        return self.decoder.feed(data) if data else ["q"]
 
 
 def slice_cells(line, start, width):
@@ -823,18 +887,21 @@ def gpu_process_selection(data, args, limit=None):
     rows = [p for p in data["gpu_processes"] if args.user is None or p["user"] == args.user]
     if limit is None and (not args.full or not args.auto_top):
         limit = args.top
-    visible = rows if limit is None else sorted(rows, key=lambda p: (-(p["vram_bytes"] or 0), p["gpu_index"]))[:limit]
+    visible = rows if limit is None else sorted(rows, key=lambda p: (-(p["vram_bytes"] or 0), -(p.get("shared_memory_bytes") or 0), -(p["gpu_percent"] or 0), p["gpu_index"]))[:limit]
     return rows, visible
 
 
 def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=None):
     devices = data["gpus"]
     if not devices:
-        parts = [literal("GPU: live NVIDIA metrics unavailable", "yellow")]
+        parts = [literal("GPU: live metrics unavailable", "yellow")]
         for d in data["system"]["display_devices"]:
             parts.append(literal(f"  {d['bus']} · {d['vendor']} · {d['name']}"))
         return parts
     cols = [("GPU", False), ("Model", False), ("GPU%", True), ("VRAM used / total", True), ("VRAM%", True)]
+    shared_devices = any(g.get("shared_memory_bytes") is not None for g in devices)
+    if shared_devices:
+        cols.append(("Shared GPU RAM", True))
     if args.full and not compact:
         cols += [("Temp", True), ("Power", True)]
     t = table("GPUs" + (" · driver " + devices[0]["driver"] if not compact else ""), cols, args, compact)
@@ -847,6 +914,8 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=
         vram_percent = 100 * used / total if total and used is not None else None
         row = [literal(g["index"]), literal(g["name"]), gauge(g["gpu_percent"], args, width=bar_width) if use_bars else percent(g["gpu_percent"]),
                literal(f"{size(used)} / {size(total)}"), gauge(vram_percent, args, width=bar_width) if use_bars else percent(vram_percent)]
+        if shared_devices:
+            row.append(literal(size(g.get("shared_memory_bytes"))))
         if args.full and not compact:
             row += [literal(f"{g['temperature_c']:.0f}°C" if g["temperature_c"] is not None else None),
                     literal(f"{g['power_watts']:.0f} W" if g["power_watts"] is not None else None)]
@@ -857,9 +926,12 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=
         title.append(" · owner: ")
         title.append_text(user_text(args.user))
     if len(visible) < len(rows):
-        title.append(f" · showing {len(visible)}/{len(rows)} by VRAM")
+        title.append(f" · showing {len(visible)}/{len(rows)}")
     cols = [("GPU", False), ("PID", True), ("Owner", False), ("GPU%", True),
             ("VRAM", True), ("VRAM%", True), ("Process", False)]
+    shared_processes = any(p.get("shared_memory_bytes") is not None for p in visible)
+    if shared_processes:
+        cols.append(("Shared GPU RAM", True))
     wide = compact and scroll is not None
     if wide:
         cols += [("CPU%", True), ("RAM%", True), ("RAM (RSS)", True), ("Type", False),
@@ -868,7 +940,9 @@ def gpu_tables(data, args, compact=False, limit=None, terminal_width=80, scroll=
     for p in visible:
         row = [literal(p["gpu_index"]), literal(p["pid"]), user_text(p["user"]),
                        table_percent(p["gpu_percent"], args, compact, terminal_width), literal(size(p["vram_bytes"])),
-                       table_percent(p["vram_percent"], args, compact, terminal_width), process_text(Path(p["command"]).name)]
+                       table_percent(p["vram_percent"], args, compact, terminal_width), process_text(os.path.basename(p["command"]))]
+        if shared_processes:
+            row.append(literal(size(p.get("shared_memory_bytes"))))
         if wide:
             row += [percent(p.get("cpu_core_percent") if args.cpu_per_core else p.get("cpu_percent")), percent(p.get("ram_percent")),
                     literal(size(p.get("ram_bytes"))), literal(p["type"]), process_text(p.get("status")), literal(p.get("threads")),
@@ -973,7 +1047,10 @@ def user_totals(data, args, filtered=True):
             u[key] += p[key] or 0
     for p in data["gpu_processes"]:
         if not filtered or args.user is None or p["user"] == args.user:
-            get(p["user"])["vram_bytes"] += p["vram_bytes"] or 0
+            user = get(p["user"])
+            user["vram_bytes"] += p["vram_bytes"] or 0
+            if p.get("shared_memory_bytes") is not None:
+                user["shared_memory_bytes"] = user.get("shared_memory_bytes", 0) + p["shared_memory_bytes"]
     total_vram = sum(g["vram_total_bytes"] or 0 for g in data["gpus"])
     for u in users.values():
         u["ram_percent"] = 100 * u["ram_bytes"] / data["memory"]["total_bytes"]
@@ -1155,35 +1232,51 @@ def users_table(data, args, compact=False, limit=None, terminal_width=80):
     if limit is None:
         limit = len(all_rows) if args.full and args.auto_top else args.top
     rows = all_rows[:limit]
-    t = table(f"Usage by user · {len(rows)}/{len(all_rows)} owners", [("Owner", False), ("Procs", True),
-              ("CPU%", True), ("RAM%", True), ("RSS sum", True), ("GPU VRAM", True), ("VRAM%", True)], args, compact)
+    columns = [("Owner", False), ("Procs", True), ("CPU%", True), ("RAM%", True),
+               ("RSS sum", True), ("GPU VRAM", True), ("VRAM%", True)]
+    shared = any(u.get("shared_memory_bytes") is not None for u in rows)
+    if shared:
+        columns.append(("Shared GPU RAM", True))
+    t = table(f"Usage by user · {len(rows)}/{len(all_rows)} owners", columns, args, compact)
     for u in rows:
         cpu = percent(u["cpu_core_percent"]) if args.cpu_per_core else table_percent(u["cpu_percent"], args, compact, terminal_width)
-        t.add_row(user_text(u["user"]), literal(u["processes"]), cpu,
-                  table_percent(u["ram_percent"], args, compact, terminal_width), literal(size(u["ram_bytes"])), literal(size(u["vram_bytes"])),
-                  table_percent(u["vram_percent"], args, compact, terminal_width))
+        values = [user_text(u["user"]), literal(u["processes"]), cpu,
+                  table_percent(u["ram_percent"], args, compact, terminal_width), literal(size(u["ram_bytes"])),
+                  literal(size(u["vram_bytes"] if u["vram_percent"] is not None else None)),
+                  table_percent(u["vram_percent"], args, compact, terminal_width)]
+        if shared:
+            values.append(literal(size(u.get("shared_memory_bytes"))))
+        t.add_row(*values)
     return t
 
 
 def gpu_owners_table(data, args, compact=False, terminal_width=80):
     owners = {}
+    nvidia = data.get("gpu_backend") in {"NVML", "nvidia-smi", None}
     for p in data["gpu_processes"]:
         if args.user is not None and p["user"] != args.user:
             continue
         key = (p["gpu_index"], p["user"] or "?")
-        u = owners.setdefault(key, {"pids": set(), "vram_bytes": 0, "sm_sum": 0.0, "sm_known": False})
+        u = owners.setdefault(key, {"pids": set(), "vram_bytes": None, "shared_memory_bytes": None, "activity": None})
         u["pids"].add(p["pid"])
-        u["vram_bytes"] += p["vram_bytes"] or 0
-        if p["gpu_percent"] is not None:
-            u["sm_sum"] += p["gpu_percent"]
-            u["sm_known"] = True
-    t = table("GPU allocations by user", [("GPU", False), ("Owner", False), ("Procs", True),
-              ("SM sum%", True), ("VRAM", True), ("VRAM%", True)], args, compact)
+        for source, target in (("vram_bytes", "vram_bytes"), ("shared_memory_bytes", "shared_memory_bytes"),
+                               ("gpu_percent", "activity")):
+            if p.get(source) is not None:
+                u[target] = (u[target] or 0) + p[source]
+    columns = [("GPU", False), ("Owner", False), ("Procs", True),
+               ("SM sum%" if nvidia else "GPU sum%", True), ("VRAM", True), ("VRAM%", True)]
+    shared = any(u["shared_memory_bytes"] is not None for u in owners.values())
+    if shared:
+        columns.append(("Shared GPU RAM", True))
+    t = table("GPU allocations by user", columns, args, compact)
     totals = {g["index"]: g["vram_total_bytes"] for g in data["gpus"]}
-    for (index, user), u in sorted(owners.items(), key=lambda item: (item[0][0], -item[1]["vram_bytes"])):
-        total = totals.get(index)
-        t.add_row(literal(index), user_text(user), literal(len(u["pids"])), percent(u["sm_sum"] if u["sm_known"] else None),
-                  literal(size(u["vram_bytes"])), table_percent(100 * u["vram_bytes"] / total if total else None, args, compact, terminal_width))
+    for (index, user), u in sorted(owners.items(), key=lambda item: (item[0][0], -(item[1]["vram_bytes"] or 0))):
+        total, used = totals.get(index), u["vram_bytes"]
+        values = [literal(index), user_text(user), literal(len(u["pids"])), percent(u["activity"]),
+                  literal(size(used)), table_percent(100 * used / total if total and used is not None else None, args, compact, terminal_width)]
+        if shared:
+            values.append(literal(size(u["shared_memory_bytes"])))
+        t.add_row(*values)
     return t
 
 
@@ -1289,11 +1382,13 @@ def notes(data, args):
         cpu = "100% = one logical CPU; can exceed 100%" if args.cpu_per_core else "share of the entire machine"
         out.append(literal(f"CPU% = {cpu}. RAM% = RSS / physical RAM.", "dim"))
     if "gpu" in args.sections:
-        out.append(literal("GPU% = per-device SM activity; VRAM% = device capacity. — = unavailable.", "dim"))
+        backend = data.get("gpu_backend")
+        label = {"WDDM": "busiest engine", "IOKit": "driver activity"}.get(backend, "per-device SM activity")
+        out.append(literal(f"GPU% = {label}; VRAM% = device capacity. — = unavailable.", "dim"))
     if "users" in args.sections:
         out.append(literal("User RAM sums RSS (shared pages may repeat); user VRAM% uses all GPUs' capacity.", "dim"))
         if args.full and data["gpu_processes"]:
-            out.append(literal("SM sum% adds reported process activity; samples may overlap or be unavailable.", "dim"))
+            out.append(literal("GPU activity sums can overlap; unavailable readings are skipped.", "dim"))
     if "gpu" in args.sections:
         out.extend(literal(note, "yellow") for note in data["notes"])
     return out
@@ -1329,7 +1424,8 @@ def view(data, args, console, compact=False, limits=None, history=None, expanded
     if "network" in args.sections:
         parts.append(network_table(data, args, compact, limits.get("network"), console.width))
     if compact:
-        legend = "CPU%: " + ("100 = 1 thread" if args.cpu_per_core else "whole machine") + " · RAM%: RSS · GPU%: SM · —: unavailable"
+        gpu_label = {"WDDM": "busiest engine", "IOKit": "driver activity"}.get(data.get("gpu_backend"), "SM")
+        legend = "CPU%: " + ("100 = 1 thread" if args.cpu_per_core else "whole machine") + f" · RAM%: RSS · GPU%: {gpu_label} · —: unavailable"
         parts.append(Text(legend, style="dim", no_wrap=True, overflow="ellipsis"))
         parts.append(Text("q Quit  g Graphs  b Bars  f Full/short", style="bold cyan", no_wrap=True, overflow="ellipsis"))
         parts.append(Text("1 Overview  2 GPU  3 CPU  4 RAM  5 Users  6 Storage  7 Network", style="cyan", no_wrap=True, overflow="ellipsis"))
@@ -1383,15 +1479,18 @@ def watch_view(data, args, console, history=None, scroll=None):
 
 
 def live_dashboard(specs, args, console, interval, cache):
-    settings = termios.tcgetattr(sys.stdin.fileno()) if sys.stdin.isatty() else None
+    keys = WindowsKeys() if os.name == "nt" and sys.stdin.isatty() else PosixKeys()
+    with keys as keyboard:
+        watch_loop(specs, args, console, interval, cache, keyboard)
+
+
+def watch_loop(specs, args, console, interval, cache, keyboard):
     choices = {"1": ["cpu", "ram", "gpu"], "2": ["gpu"], "3": ["cpu"], "4": ["ram"],
                "5": ["users"], "6": ["storage"], "7": ["network"]}
     history = LiveHistory(args.history)
-    scroll, keyboard = ProcessScroll(), TerminalKeys()
+    scroll = ProcessScroll()
     sampler, data = None, None
     try:
-        if settings is not None:
-            tty.setcbreak(sys.stdin.fileno())
         cached, age = cache.load("snapshot") if not args.refresh else (None, None)
         if cached is not None:
             cached["_cached_age_seconds"] = age
@@ -1408,41 +1507,33 @@ def live_dashboard(specs, args, console, interval, cache):
             screen_size = console.size
             while True:
                 remaining = max(0, deadline - time.monotonic())
-                if settings is not None:
-                    ready, _, _ = select.select([sys.stdin], [], [], min(0.2, remaining))
-                    if ready:
-                        raw = os.read(sys.stdin.fileno(), 4096)
-                        if not raw:
-                            break
+                changed = False
+                for key in keyboard.poll(min(0.2, remaining)):
+                    context_changed = False
+                    if key == "q":
+                        return
+                    if key in choices:
+                        args.sections = choices[key]
+                        sampler.enrich_processes(data, args)
+                        context_changed = True
+                    elif key == "f":
+                        args.full = not args.full
+                        if args.auto_top:
+                            args.top = 10 if args.full else 5
+                        sampler.enrich_processes(data, args)
+                        context_changed = True
+                    elif key == "g":
+                        args.graphs = not args.graphs
+                    elif key == "b":
+                        args.bars = not args.bars
+                    elif not scroll.handle(key):
+                        continue
+                    changed = True
+                    if context_changed:
+                        live.update(watch_view(data, args, console, history, scroll), refresh=True)
                         changed = False
-                        for key in keyboard.feed(raw):
-                            context_changed = False
-                            if key == "q":
-                                return
-                            if key in choices:
-                                args.sections = choices[key]
-                                sampler.enrich_processes(data, args)
-                                context_changed = True
-                            elif key == "f":
-                                args.full = not args.full
-                                if args.auto_top:
-                                    args.top = 10 if args.full else 5
-                                sampler.enrich_processes(data, args)
-                                context_changed = True
-                            elif key == "g":
-                                args.graphs = not args.graphs
-                            elif key == "b":
-                                args.bars = not args.bars
-                            elif not scroll.handle(key):
-                                continue
-                            changed = True
-                            if context_changed:
-                                live.update(watch_view(data, args, console, history, scroll), refresh=True)
-                                changed = False
-                        if changed:
-                            live.update(watch_view(data, args, console, history, scroll), refresh=True)
-                else:
-                    time.sleep(min(0.2, remaining))
+                if changed:
+                    live.update(watch_view(data, args, console, history, scroll), refresh=True)
                 if time.monotonic() >= deadline:
                     data = sampler.sample(0)
                     sampler.enrich_processes(data, args)
@@ -1458,8 +1549,6 @@ def live_dashboard(specs, args, console, interval, cache):
             cache.save("snapshot", data, force=True)
         if sampler is not None:
             sampler.gpu.close()
-        if settings is not None:
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, settings)
 
 
 def parse_sections(values, full, watch):
@@ -1478,6 +1567,8 @@ def parse_sections(values, full, watch):
 
 
 def main():
+    if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Rich system overview, resource views, and a live TUI with process/user attribution (read-only).",
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog="""Examples:
@@ -1488,7 +1579,7 @@ def main():
   sysinfo cpu,ram                  Select multiple sections, separated by commas
   sysinfo users --full             Usage per user, plus allocations per GPU/user
   sysinfo storage,network --full   Detailed disks, filesystems, and network
-  sysinfo gpu --user aannafee      Filter process rows to an owning user
+  sysinfo gpu --user alice         Filter process rows to an owning user
   sysinfo --live                  Rich TUI with rolling graphs and usage bars
   sysinfo gpu --live               Start the TUI in the GPU view
   sysinfo ram --live --top 20      Start the TUI with RAM leaders
@@ -1509,7 +1600,7 @@ Bars adapt to terminal width; --no-bars keeps numeric percentages only.
 CPU% is a percentage of all logical CPUs by default. --cpu-per-core uses
 top/htop accounting (100% = one logical CPU, possibly above 100%).
 RAM uses resident memory (RSS); shared pages can appear in multiple processes.
-GPU% measures SM activity, separate from VRAM allocated. Unsupported GPU
+GPU% measures device or engine activity, separate from GPU memory. Unsupported GPU
 metrics are shown as unavailable, never as zero. GPU sampling windows may
 differ from the CPU interval. Root is not required; protected data may be absent.
 The live dashboard limits rows to fit; switch views or take a --full snapshot.
@@ -1521,7 +1612,7 @@ Scroll right for process state, threads, executable paths, and command arguments
 Graphs retain history across views and use a fixed 0-100% scale. Network rate
 graphs scale to their recent peak in bytes/sec. Small terminals use sparklines.
 CPU graphs show whole-machine utilization, including with --cpu-per-core.
-GPU collection uses the native NVIDIA driver API when available.
+GPU metrics use NVML or nvidia-smi on Linux, IOKit on macOS, and WDDM on Windows.
 Hardware inventory is cached for five minutes and invalidated after reboot.
 Live startup may briefly show the last snapshot, clearly marked with its age.
 Fresh resource samples replace it; view changes reuse the latest sampled frame.

@@ -1,0 +1,54 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install uv -r requirements.txt
+      - name: Test collectors, rendering, and keyboard controls
+        run: python -m unittest discover -s tests -v
+      - name: Verify Unix installer and snapshot
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/sysinfo install"
+          ./install.sh --prefix "$prefix"
+          "$prefix/bin/sysinfo" --full --no-cache --plain > "$RUNNER_TEMP/sysinfo.txt"
+          "$prefix/bin/sysinfo" --no-cache --json > "$RUNNER_TEMP/sysinfo.json"
+          python -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["system"]["logical_cpus"] > 0 and d["memory"]["total_bytes"] > 0 and d["processes"]; assert {"filesystems", "network", "users", "gpus"} <= d.keys()' "$RUNNER_TEMP/sysinfo.json"
+      - name: Verify Windows installer and snapshot
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'sysinfo install'
+          ./install.ps1 -Prefix $prefix
+          $sysinfo = Join-Path $prefix 'bin/sysinfo.cmd'
+          & $sysinfo --full --no-cache --plain
+          if ($LASTEXITCODE -ne 0) { throw 'Full snapshot failed.' }
+          $data = & $sysinfo --no-cache --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$data.system.logical_cpus -or !$data.memory.total_bytes -or !$data.processes) {
+            throw 'JSON snapshot did not contain system, memory, and process data.'
+          }
+          foreach ($key in 'filesystems', 'network', 'users', 'gpus') {
+            if ($data.PSObject.Properties.Name -notcontains $key) { throw "Missing JSON section: $key" }
+          }
