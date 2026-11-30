@@ -127,7 +127,7 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn(f"{repo}/commit/{sha}", notes)
         self.assertIn(f"{repo}/releases/download/v0.1.3/sysinfo-v0.1.3-windows-arm64.zip", notes)
         self.assertIn("gh release verify v0.1.3 --repo ahnafnafee/sysinfo", notes)
-        self.assertIn(f"{repo}/releases/download/v0.1.3/install-sysinfo.ps1", notes)
+        self.assertIn(f"& {{ irm '{repo}/releases/download/v0.1.3/install-sysinfo.ps1' | iex }}", notes)
         self.assertIn(f"curl -fsSL {repo}/releases/download/v0.1.3/install-sysinfo.sh | sh", notes)
         self.assertIn("On Linux and macOS:", notes)
         self.assertIn("brew install ahnafnafee/sysinfo/sysinfo", notes)

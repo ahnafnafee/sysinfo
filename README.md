@@ -56,7 +56,7 @@ Use `sh -s -- --prefix DIRECTORY` in the install pipeline to choose a different 
 ### Windows with PowerShell
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://github.com/ahnafnafee/sysinfo/releases/latest/download/install-sysinfo.ps1')))
+& { irm 'https://github.com/ahnafnafee/sysinfo/releases/latest/download/install-sysinfo.ps1' | iex }
 sysinfo --live
 ```
 

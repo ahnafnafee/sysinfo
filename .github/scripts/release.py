@@ -179,7 +179,7 @@ def release_notes(tag, previous_tag, repository_url, commits):
                   "```sh", f"curl -fsSL {download}/{UNIX_INSTALLER} | sh", "```",
                   "", "On Windows, run in PowerShell:", "",
                   "```powershell",
-                  f"& ([scriptblock]::Create((irm '{download}/{WINDOWS_INSTALLER}')))",
+                  f"& {{ irm '{download}/{WINDOWS_INSTALLER}' | iex }}",
                   "```", "", "On macOS, install the latest version from the Homebrew tap:", "",
                   "```bash", "brew install ahnafnafee/sysinfo/sysinfo", "```",
                   "", "## Verification", "",
