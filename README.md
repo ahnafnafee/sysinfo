@@ -14,7 +14,8 @@
     <a href="#install"><strong>Get started</strong></a> &nbsp;·&nbsp;
     <a href="#features">Features</a> &nbsp;·&nbsp;
     <a href="#keyboard-controls">Keyboard controls</a> &nbsp;·&nbsp;
-    <a href="#gpu-metrics">GPU support</a>
+    <a href="#gpu-metrics">GPU support</a> &nbsp;·&nbsp;
+    <a href="https://github.com/ahnafnafee/sysinfo/releases">Releases</a>
   </p>
   <a href="assets/dashboard.webp"><img src="assets/dashboard.webp" width="100%" alt="Actual sysinfo live terminal dashboard with CPU, RAM, and GPU history, NVIDIA device totals, and owner-colored process rows"></a>
   <p><sub><code>sysinfo --live</code> captured on Linux. Host and process identifiers are anonymized.</sub></p>
@@ -125,6 +126,10 @@ python sysinfo --no-cache --json
 
 GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Windows. GPU collector tests use hardware-independent fixtures.
 
+## Releases
+
+Each update to `main` that passes CI publishes a GitHub release with source archives and generated release notes. Versions start at `v0.1.0`. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version.
+
 ## License
 
-Licensed under the [GNU Affero General Public License v3.0](LICENSE) (\`AGPL-3.0-only\`).
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`).

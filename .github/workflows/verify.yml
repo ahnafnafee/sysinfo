@@ -2,7 +2,12 @@ name: Verify
 
 on:
   push:
+    branches: ['**']
   pull_request:
+
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'verify-release-main' || format('verify-{0}', github.run_id) }}
+  queue: max
 
 permissions:
   contents: read
@@ -52,3 +57,19 @@ jobs:
           foreach ($key in 'filesystems', 'network', 'users', 'gpus') {
             if ($data.PSObject.Properties.Name -notcontains $key) { throw "Missing JSON section: $key" }
           }
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag and publish the tested revision
+        run: python3 .github/scripts/release.py
+        env:
+          GH_TOKEN: ${{ github.token }}
