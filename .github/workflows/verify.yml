@@ -109,6 +109,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -118,7 +121,28 @@ jobs:
           pattern: sysinfo-package-*
           path: ${{ runner.temp }}/sysinfo-release-assets
           merge-multiple: true
+      - name: Prepare release checksums
+        run: python3 .github/scripts/release.py prepare --tag "${{ needs.plan.outputs.tag }}" --assets "${{ runner.temp }}/sysinfo-release-assets"
+      - name: Sign build provenance
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: '${{ runner.temp }}/sysinfo-release-assets/*'
       - name: Publish the tested revision and binaries
-        run: python3 .github/scripts/release.py publish --tag "${{ needs.plan.outputs.tag }}" --assets "${{ runner.temp }}/sysinfo-release-assets"
+        run: >-
+          python3 .github/scripts/release.py publish
+          --tag "${{ needs.plan.outputs.tag }}"
+          --assets "${{ runner.temp }}/sysinfo-release-assets"
+          --bundle "${{ steps.provenance.outputs.bundle-path }}"
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Verify the signed GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          for attempt in {1..8}; do
+            if gh release verify "$RELEASE_TAG"; then exit 0; fi
+            sleep 4
+          done
+          exit 1

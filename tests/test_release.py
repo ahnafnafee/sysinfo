@@ -41,6 +41,29 @@ class ReleaseAssetTests(unittest.TestCase):
             for line in lines:
                 digest, filename = line.split("  ", 1)
                 self.assertEqual(digest, hashlib.sha256(filename.encode()).hexdigest())
+            self.assertEqual(release["package_files"](directory, tag, verify=True), archives)
+            archives[0].write_bytes(b"changed")
+            with self.assertRaisesRegex(SystemExit, "changed after"):
+                release["package_files"](directory, tag, verify=True)
+
+
+class ReleaseNotesTests(unittest.TestCase):
+    def test_notes_group_changes_and_link_to_downloads_and_verification(self):
+        repo = "https://github.com/ahnafnafee/sysinfo"
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        notes = release["release_notes"]("v0.1.3", "v0.1.2", repo, [
+            (sha, "feat(cli): Export metrics\n\nRelease-Note: JSON includes GPU activity."),
+            (sha, "fix: Correct a label\n\nBREAKING CHANGE: Old flag removed"),
+            (sha, "docs: Fix install steps"),
+        ])
+        self.assertIn("## Features\n\n- Export metrics", notes)
+        self.assertIn("  - JSON includes GPU activity.", notes)
+        self.assertIn("## Breaking changes\n\n- Correct a label", notes)
+        self.assertIn("## Documentation\n\n- Fix install steps", notes)
+        self.assertIn(f"{repo}/commit/{sha}", notes)
+        self.assertIn(f"{repo}/releases/download/v0.1.3/sysinfo-v0.1.3-windows-arm64.zip", notes)
+        self.assertIn("gh release verify v0.1.3 --repo ahnafnafee/sysinfo", notes)
+        self.assertIn(f"{repo}/compare/v0.1.2...v0.1.3", notes)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 
 INITIAL_VERSION = (0, 1, 0)
@@ -22,6 +24,9 @@ STABLE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 BREAKING_SUBJECT = re.compile(r"^[\w-]+(?:\([^\n)]+\))?!:")
 BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE:", re.MULTILINE)
 FEATURE_SUBJECT = re.compile(r"^feat(?:\([^\n)]+\))?:")
+COMMIT_PREFIX = re.compile(r"^(?P<kind>[\w-]+)(?:\([^\n)]+\))?!?:\s+")
+NOTE_TRAILER = re.compile(r"^Release-Note:[ \t]+(.+)$", re.MULTILINE)
+NOTE_SECTIONS = ("Breaking changes", "Features", "Fixes", "Documentation", "Build and release", "Other changes")
 
 
 def archive_name(tag, os_name, arch):
@@ -112,27 +117,89 @@ def write_plan():
     print(f"Planned release {tag} for {len(matrix)} targets")
 
 
-def package_files(directory, tag):
+def package_files(directory, tag, *, verify=False):
     files = [directory / archive_name(tag, os_name, arch) for os_name, arch in TARGET_RUNNERS]
     missing = [path.name for path in files if not path.is_file() or not path.stat().st_size]
     if missing:
         raise SystemExit("Missing release archives: " + ", ".join(missing))
     checksums = directory / "SHA256SUMS"
-    with checksums.open("w", encoding="utf-8", newline="\n") as output:
-        for path in sorted(files):
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            print(f"{digest}  {path.name}", file=output)
+    lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in sorted(files)]
+    manifest = "".join(lines).encode("utf-8")
+    if verify:
+        if not checksums.is_file() or checksums.read_bytes() != manifest:
+            raise SystemExit("Release archives changed after the checksums were prepared.")
+    else:
+        checksums.write_bytes(manifest)
     return [*files, checksums]
 
 
-def publish(expected_tag, directory):
+def note_text(value):
+    escaped = re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
+    return escaped.replace("@", "&#64;")
+
+
+def release_notes(tag, previous_tag, repository_url, commits):
+    sections = {heading: [] for heading in NOTE_SECTIONS}
+    categories = {"feat": "Features", "fix": "Fixes", "perf": "Fixes", "docs": "Documentation",
+                  "build": "Build and release", "ci": "Build and release", "test": "Build and release"}
+    for sha, message in commits:
+        subject = message.splitlines()[0]
+        prefix = COMMIT_PREFIX.match(subject)
+        if BREAKING_SUBJECT.match(subject) or BREAKING_FOOTER.search(message):
+            heading = "Breaking changes"
+        else:
+            heading = categories.get(prefix["kind"] if prefix else "", "Other changes")
+        title = subject[prefix.end():] if prefix else subject
+        lines = [f"- {note_text(title)} ([{sha[:7]}]({repository_url}/commit/{sha}))"]
+        lines.extend(f"  - {note_text(detail)}" for detail in NOTE_TRAILER.findall(message))
+        sections[heading].extend(lines)
+
+    lines = []
+    for heading, items in sections.items():
+        if items:
+            lines.extend((f"## {heading}", "", *items, ""))
+    download = f"{repository_url}/releases/download/{tag}"
+    lines.extend(("## Downloads", "", "Each archive contains a standalone executable.",
+                  "", "| Platform | x64 | ARM64 |", "| --- | --- | --- |"))
+    for os_name, platform_name in (("linux", "Linux"), ("macos", "macOS"), ("windows", "Windows")):
+        links = [f"[{arch}]({download}/{archive_name(tag, os_name, arch)})" for arch in ("x64", "arm64")]
+        lines.append(f"| {platform_name} | {' | '.join(links)} |")
+    repo = repository_url.removeprefix(os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/")
+    lines.extend(("", "## Verification", "",
+                  "GitHub signs the release attestation for the tag, commit, and uploaded files.",
+                  "", "```bash", f"gh release verify {tag} --repo {repo}", "```", "",
+                  f"[SHA-256 checksums]({download}/SHA256SUMS) · "
+                  f"[Signed build provenance]({download}/sysinfo-{tag}-provenance.sigstore.json)", ""))
+    if previous_tag:
+        lines.append(f"[Full changelog]({repository_url}/compare/{previous_tag}...{tag})")
+    return "\n".join(lines) + "\n"
+
+
+def notes_for_revision(tag, target, previous_tag):
+    selection = f"{previous_tag}..{target}" if previous_tag else target
+    raw_log = git("log", "--no-merges", "--format=%H%x09%B%x00", selection)
+    commits = []
+    for record in raw_log.split("\0"):
+        sha, _, message = record.lstrip("\r\n").partition("\t")
+        if message.strip():
+            commits.append((sha, message.strip()))
+    repository_url = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"]
+    return release_notes(tag, previous_tag, repository_url, commits)
+
+
+def publish(expected_tag, directory, bundle):
     planned = plan()
     if planned is None:
         return
     tag, target, previous_tag = planned
     if expected_tag != tag:
         raise SystemExit(f"Release plan changed from {expected_tag} to {tag}")
-    files = package_files(directory, tag)
+    files = package_files(directory, tag, verify=True)
+    if not bundle.is_file() or not bundle.stat().st_size:
+        raise SystemExit("Missing signed build provenance.")
+    provenance = directory / f"sysinfo-{tag}-provenance.sigstore.json"
+    shutil.copyfile(bundle, provenance)
+    files.append(provenance)
     tagged = git("tag", "--list", tag)
     if tagged:
         if git("rev-parse", f"{tag}^{{commit}}") != target:
@@ -146,11 +213,11 @@ def publish(expected_tag, directory):
         print(f"{tag} already published.")
         return
     if existing is None:
-        command = ["gh", "release", "create", tag, "--verify-tag", "--draft",
-                   "--title", f"sysinfo {tag}", "--generate-notes"]
-        if previous_tag:
-            command.extend(["--notes-start-tag", previous_tag])
-        subprocess.run(command, check=True)
+        with TemporaryDirectory(prefix="sysinfo-release-") as temporary:
+            notes = Path(temporary) / "notes.md"
+            notes.write_text(notes_for_revision(tag, target, previous_tag), encoding="utf-8")
+            subprocess.run(["gh", "release", "create", tag, "--verify-tag", "--draft",
+                            "--title", f"sysinfo {tag}", "--notes-file", str(notes)], check=True)
 
     # Retries can replace generated files on the draft. Public releases are immutable to this workflow.
     subprocess.run(["gh", "release", "upload", tag, "--clobber", *map(str, files)], check=True)
@@ -164,14 +231,21 @@ def main():
     parser = argparse.ArgumentParser()
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("plan")
-    publish_parser = subcommands.add_parser("publish")
-    publish_parser.add_argument("--tag", required=True)
-    publish_parser.add_argument("--assets", required=True, type=Path)
+    for command in ("prepare", "publish"):
+        subparser = subcommands.add_parser(command)
+        subparser.add_argument("--tag", required=True)
+        subparser.add_argument("--assets", required=True, type=Path)
+        if command == "publish":
+            subparser.add_argument("--bundle", required=True, type=Path)
     args = parser.parse_args()
     if args.command == "plan":
         write_plan()
+    elif not STABLE_TAG.fullmatch(args.tag):
+        parser.error("expected a stable release tag")
+    elif args.command == "prepare":
+        package_files(args.assets, args.tag)
     else:
-        publish(args.tag, args.assets)
+        publish(args.tag, args.assets, args.bundle)
 
 
 if __name__ == "__main__":
