@@ -179,7 +179,7 @@ GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Wi
 
 ## Releases
 
-Each update to `main` that passes CI publishes a GitHub release with six platform archives, SHA-256 checksums, source archives, and release notes grouped by change type. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version. Use a `Release-Note:` line in the commit body to add a user-facing detail.
+CI publishes tested revisions of `main` with six platform archives, SHA-256 checksums, source archives, and release notes grouped by change type. If `main` supersedes a run whose workflow files differ, a later passing run releases its changes. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version. Use a `Release-Note:` line in the commit body to add a user-facing detail.
 
 Starting with `v0.1.3`, GitHub signs an immutable release attestation covering the tag, commit, and uploaded files. Each release also includes a signed Sigstore build provenance bundle for the platform archives, the platform installers when included, and `SHA256SUMS`.
 

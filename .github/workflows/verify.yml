@@ -154,6 +154,7 @@ jobs:
         with:
           subject-path: '${{ runner.temp }}/sysinfo-release-assets/*'
       - name: Publish the tested revision and binaries
+        id: publish
         run: >-
           python3 .github/scripts/release.py publish
           --tag "${{ needs.plan.outputs.tag }}"
@@ -162,9 +163,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Verify the signed GitHub release
+        if: steps.publish.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_TAG: ${{ steps.publish.outputs.tag }}
         run: |
           for attempt in {1..8}; do
             if gh release verify "$RELEASE_TAG"; then exit 0; fi

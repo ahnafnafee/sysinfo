@@ -3,8 +3,10 @@
 import hashlib
 from pathlib import Path
 import runpy
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 release = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".github/scripts/release.py"))
 bump = release["bump"]
@@ -22,6 +24,66 @@ class ReleaseVersionTests(unittest.TestCase):
                         "docs: remove flag\n\nBREAKING-CHANGE: flag removed"):
             with self.subTest(message=message):
                 self.assertEqual(bump((0, 1, 2), ["feat: add view", message]), (1, 0, 0))
+
+
+class ReleasePublishTests(unittest.TestCase):
+    def test_plan_skips_a_new_tag_if_the_tested_workflow_differs_from_main(self):
+        plan = release["plan"]
+        target = "a" * 40
+        for changed in ("", ".github/workflows/verify.yml"):
+            with self.subTest(changed=changed):
+                commands = {
+                    ("rev-parse", "HEAD"): target,
+                    ("tag", "--list", "--merged", "origin/main", "v*"): "",
+                    ("diff", "--name-only", "--no-renames", "--diff-filter=AMT",
+                     "origin/main", target, "--", ".github/workflows"): changed,
+                }
+                with (
+                    patch.dict(plan.__globals__, {"git": lambda *args: commands[args]}),
+                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
+                ):
+                    planned = plan()
+                self.assertEqual(planned, None if changed else ("v0.1.0", target, None))
+
+    def test_publish_can_report_an_already_published_tag_for_verification(self):
+        plan = release["plan"]
+        tag, target = "v0.3.2", "a" * 40
+        functions = {
+            "git": Mock(return_value=target),
+            "stable_tags": Mock(return_value=[((0, 3, 2), tag, target)]),
+            "release_info": Mock(return_value={"isDraft": False}),
+        }
+        with (
+            patch.dict(plan.__globals__, functions),
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
+        ):
+            self.assertIsNone(plan())
+            self.assertEqual(plan(skip_published=False), (tag, target, None))
+
+    def test_replans_after_a_rejected_tag_push(self):
+        publish = release["publish"]
+        tag, target = "v0.3.2", "a" * 40
+        planned = (tag, target, "v0.3.1")
+        command = ["git", "push", "origin", f"{target}:refs/tags/{tag}"]
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            bundle = directory / "bundle.json"
+            bundle.write_text("{}", encoding="utf-8")
+            for replanned in (None, planned):
+                with self.subTest(replanned=replanned):
+                    plan = Mock(side_effect=[planned, replanned])
+                    functions = {"plan": plan, "git": Mock(return_value=""),
+                                 "package_files": Mock(return_value=[])}
+                    with patch.dict(publish.__globals__, functions), patch.object(
+                        subprocess, "run", return_value=subprocess.CompletedProcess(command, 1)
+                    ) as run:
+                        if replanned is None:
+                            self.assertIsNone(publish(tag, directory, bundle))
+                        else:
+                            with self.assertRaises(subprocess.CalledProcessError):
+                                publish(tag, directory, bundle)
+                    run.assert_called_once_with(command)
+                    self.assertEqual(plan.call_count, 2)
 
 
 class ReleaseAssetTests(unittest.TestCase):

@@ -76,7 +76,7 @@ def release_info(tag):
     raise SystemExit(result.stderr.strip() or f"Could not check release {tag}")
 
 
-def plan():
+def plan(*, skip_published=True):
     subprocess.run(["git", "fetch", "--quiet", "origin", "--tags"], check=True)
     target = git("rev-parse", "HEAD")
     if not is_ancestor(target, "origin/main"):
@@ -87,10 +87,11 @@ def plan():
     previous = tags[0] if tags else None
     if previous and previous[2] == target:
         tag = previous[1]
-        existing = release_info(tag)
-        if existing is not None and not existing["isDraft"]:
-            print(f"{tag} already published.")
-            return
+        if skip_published:
+            existing = release_info(tag)
+            if existing is not None and not existing["isDraft"]:
+                print(f"{tag} already published.")
+                return
         # A retry can finish publishing a tag created by an earlier attempt.
         previous = next((entry for entry in tags[1:] if entry[2] != target and
                          is_ancestor(entry[2], target)), None)
@@ -98,6 +99,11 @@ def plan():
         print(f"The tested revision is already included in {previous[1]}.")
         return
     else:
+        # The Actions token cannot tag a revision that introduces workflows relative to main.
+        if git("diff", "--name-only", "--no-renames", "--diff-filter=AMT",
+               "origin/main", target, "--", ".github/workflows"):
+            print("Skipping the superseded revision because its workflows differ from current main.")
+            return
         if previous:
             messages = git("log", "--format=%B%x00", f"{previous[2]}..{target}").split("\0")
             version = bump(previous[0], [message.strip() for message in messages])
@@ -199,7 +205,7 @@ def notes_for_revision(tag, target, previous_tag):
 
 
 def publish(expected_tag, directory, bundle):
-    planned = plan()
+    planned = plan(skip_published=False)
     if planned is None:
         return
     tag, target, previous_tag = planned
@@ -216,13 +222,17 @@ def publish(expected_tag, directory, bundle):
         if git("rev-parse", f"{tag}^{{commit}}") != target:
             raise SystemExit(f"{tag} points at a different revision")
     else:
-        subprocess.run(["git", "tag", tag, target], check=True)
-        subprocess.run(["git", "push", "origin", f"refs/tags/{tag}"], check=True)
+        push = subprocess.run(["git", "push", "origin", f"{target}:refs/tags/{tag}"])
+        if push.returncode:
+            # Main may have advanced since planning. Recheck before reporting the push failure.
+            if plan() is None:
+                return
+            push.check_returncode()
 
     existing = release_info(tag)
     if existing is not None and not existing["isDraft"]:
         print(f"{tag} already published.")
-        return
+        return tag
     if existing is None:
         with TemporaryDirectory(prefix="sysinfo-release-") as temporary:
             notes = Path(temporary) / "notes.md"
@@ -236,6 +246,7 @@ def publish(expected_tag, directory, bundle):
     if any(uploaded.get(path.name) != path.stat().st_size for path in files):
         raise SystemExit(f"Uploaded asset sizes did not match the build for {tag}")
     subprocess.run(["gh", "release", "edit", tag, "--draft=false", "--latest"], check=True)
+    return tag
 
 
 def main():
@@ -259,7 +270,10 @@ def main():
             shutil.copyfile(root / source, args.assets / destination)
         package_files(args.assets, args.tag)
     else:
-        publish(args.tag, args.assets, args.bundle)
+        published_tag = publish(args.tag, args.assets, args.bundle)
+        if published_tag and "GITHUB_OUTPUT" in os.environ:
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                print(f"tag={published_tag}", file=output)
 
 
 if __name__ == "__main__":
