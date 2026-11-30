@@ -36,6 +36,15 @@
 
 ## Install
 
+### Linux with sh
+
+```sh
+curl -fsSL https://github.com/ahnafnafee/sysinfo/releases/latest/download/install-sysinfo.sh | sh
+~/.local/bin/sysinfo --live
+```
+
+The installer selects the native archive, verifies its SHA-256 checksum, and installs to `~/.local/bin`. Run it again to upgrade. Use `sh -s -- --prefix DIRECTORY` in the pipeline to choose a different install location.
+
 ### Windows with PowerShell
 
 ```powershell
@@ -162,7 +171,7 @@ GitHub Actions runs the tests and installer smoke checks on Linux, macOS, and Wi
 
 Each update to `main` that passes CI publishes a GitHub release with six platform archives, SHA-256 checksums, source archives, and release notes grouped by change type. A `feat:` commit bumps the minor version, a breaking-change marker such as `feat!:` or `BREAKING CHANGE:` bumps the major version, and other commits bump the patch version. Use a `Release-Note:` line in the commit body to add a user-facing detail.
 
-Starting with `v0.1.3`, GitHub signs an immutable release attestation covering the tag, commit, and uploaded files. Each release also includes a signed Sigstore build provenance bundle for the platform archives, the Windows installer when included, and `SHA256SUMS`.
+Starting with `v0.1.3`, GitHub signs an immutable release attestation covering the tag, commit, and uploaded files. Each release also includes a signed Sigstore build provenance bundle for the platform archives, the platform installers when included, and `SHA256SUMS`.
 
 ```bash
 gh release verify --repo ahnafnafee/sysinfo

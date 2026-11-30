@@ -34,10 +34,10 @@ class ReleaseAssetTests(unittest.TestCase):
             for os_name, arch in release["TARGET_RUNNERS"]:
                 filename = release["archive_name"](tag, os_name, arch)
                 (directory / filename).write_bytes(filename.encode())
-            installer = release["WINDOWS_INSTALLER"]
-            (directory / installer).write_bytes(installer.encode())
+            for installer in release["INSTALLER_SOURCES"]:
+                (directory / installer).write_bytes(installer.encode())
             archives = release["package_files"](directory, tag)
-            self.assertEqual(len(archives), 8)
+            self.assertEqual(len(archives), 9)
             lines = (directory / "SHA256SUMS").read_text().splitlines()
             self.assertEqual({line.split("  ", 1)[1] for line in lines}, {f.name for f in archives[:-1]})
             for line in lines:
@@ -66,6 +66,7 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn(f"{repo}/releases/download/v0.1.3/sysinfo-v0.1.3-windows-arm64.zip", notes)
         self.assertIn("gh release verify v0.1.3 --repo ahnafnafee/sysinfo", notes)
         self.assertIn(f"{repo}/releases/download/v0.1.3/install-sysinfo.ps1", notes)
+        self.assertIn(f"curl -fsSL {repo}/releases/download/v0.1.3/install-sysinfo.sh | sh", notes)
         self.assertIn("brew install ahnafnafee/sysinfo/sysinfo", notes)
         self.assertIn(f"{repo}/compare/v0.1.2...v0.1.3", notes)
 

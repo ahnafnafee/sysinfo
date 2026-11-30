@@ -12,7 +12,9 @@ from tempfile import TemporaryDirectory
 
 
 INITIAL_VERSION = (0, 1, 0)
+LINUX_INSTALLER = "install-sysinfo.sh"
 WINDOWS_INSTALLER = "install-sysinfo.ps1"
+INSTALLER_SOURCES = {LINUX_INSTALLER: "install-release.sh", WINDOWS_INSTALLER: "install-release.ps1"}
 TARGET_RUNNERS = {
     ("linux", "x64"): "ubuntu-22.04",
     ("linux", "arm64"): "ubuntu-22.04-arm",
@@ -120,7 +122,7 @@ def write_plan():
 
 def package_files(directory, tag, *, verify=False):
     files = [directory / archive_name(tag, os_name, arch) for os_name, arch in TARGET_RUNNERS]
-    files.append(directory / WINDOWS_INSTALLER)
+    files.extend(directory / installer for installer in INSTALLER_SOURCES)
     missing = [path.name for path in files if not path.is_file() or not path.stat().st_size]
     if missing:
         raise SystemExit("Missing release assets: " + ", ".join(missing))
@@ -167,7 +169,9 @@ def release_notes(tag, previous_tag, repository_url, commits):
         links = [f"[{arch}]({download}/{archive_name(tag, os_name, arch)})" for arch in ("x64", "arm64")]
         lines.append(f"| {platform_name} | {' | '.join(links)} |")
     repo = repository_url.removeprefix(os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/")
-    lines.extend(("", "## Install from the terminal", "", "On Windows, run in PowerShell:", "",
+    lines.extend(("", "## Install from the terminal", "", "On Linux:", "",
+                  "```sh", f"curl -fsSL {download}/{LINUX_INSTALLER} | sh", "```",
+                  "", "On Windows, run in PowerShell:", "",
                   "```powershell",
                   f"& ([scriptblock]::Create((irm '{download}/{WINDOWS_INSTALLER}')))",
                   "```", "", "On macOS, install the latest version from the Homebrew tap:", "",
@@ -250,8 +254,9 @@ def main():
     elif not STABLE_TAG.fullmatch(args.tag):
         parser.error("expected a stable release tag")
     elif args.command == "prepare":
-        installer = Path(__file__).resolve().parents[2] / "install-release.ps1"
-        shutil.copyfile(installer, args.assets / WINDOWS_INSTALLER)
+        root = Path(__file__).resolve().parents[2]
+        for destination, source in INSTALLER_SOURCES.items():
+            shutil.copyfile(root / source, args.assets / destination)
         package_files(args.assets, args.tag)
     else:
         publish(args.tag, args.assets, args.bundle)
