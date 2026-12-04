@@ -43,25 +43,39 @@ class StorageTests(TestCase):
                          [(disk.mountpoint, disk.fstype), (pool.mountpoint, pool.fstype)])
         self.assertEqual(filesystems[1]["total_bytes"], usage.total)
 
-    def test_storage_views_skip_only_complete_mergerfs_backing_mounts(self):
+    def test_storage_views_nest_only_complete_mergerfs_backing_mounts(self):
         data = fixture()
         base = data["filesystems"][0]
         data["filesystems"].extend([
             {**base, "mount": "/srv/disks/one", "percent": 80},
+            {**base, "mount": "/srv/disks/two"},
             {**base, "mount": "/srv/other"},
             {**base, "mount": "/srv/storage", "device": "pool", "type": "fuse.mergerfs",
-             "backing_mounts": ["/srv/disks/one", "/srv/other/subdir"]},
+             "backing_mounts": ["/srv/disks/one", "/srv/disks/two", "/srv/other/subdir"]},
         ])
         args = arguments(sections=["storage"], full=True)
-        _, output = render(app.Group(*app.storage_tables(data, args)), width=130)
+        tables = app.storage_tables(data, args)
+        _, output = render(app.Group(*tables), width=130)
+        self.assertEqual(tables[-1].row_count, 3)
         self.assertIn("/srv/storage", output)
         self.assertIn("/srv/other", output)
-        self.assertNotIn("/srv/disks/one", output)
+        self.assertNotIn("/srv/other/subdir", output)
+        member_lines = [line for line in output.splitlines() if "/srv/disks/" in line]
+        self.assertEqual(len(member_lines), 2)
+        self.assertIn("  ├─ /srv/disks/one", member_lines[0])
+        self.assertIn("  └─ /srv/disks/two", member_lines[1])
+        for line in member_lines:
+            self.assertFalse(any(cell.strip() for cell in line.split("│")[2:-1]))
+
+        plain = arguments(sections=["storage"], full=True, plain=True)
+        _, plain_output = render(app.Group(*app.storage_tables(data, plain)), width=130)
+        self.assertIn("  +- /srv/disks/one", plain_output)
+        self.assertIn("  '- /srv/disks/two", plain_output)
 
         keys = {metric["key"] for metric in app.graph_metrics(data, args)}
         self.assertIn(("storage", "/srv/storage"), keys)
         self.assertNotIn(("storage", "/srv/disks/one"), keys)
-        self.assertEqual(len(data["filesystems"]), 4)
+        self.assertEqual(len(data["filesystems"]), 5)
 
     def test_mergerfs_mounts_remain_visible_when_capacity_coverage_is_unknown(self):
         with patch.object(app.os, "getxattr", side_effect=OSError, create=True):

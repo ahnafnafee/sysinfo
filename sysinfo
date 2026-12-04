@@ -1479,8 +1479,21 @@ def storage_tables(data, args, compact=False, limit=None, terminal_width=80):
     shown = rows if limit is None else sorted(rows, key=lambda f: -f["percent"])[:limit]
     title = "Mounted filesystems" + (f" · {len(shown)}/{len(rows)} by usage" if len(shown) < len(rows) else "")
     t = table(title, cols, args, compact)
+    backing_paths = {posixpath.normpath(f["mount"]): f["mount"] for f in data["filesystems"]
+                     if f["type"] != "fuse.mergerfs"}
+    fork, end = ("+-", "'-") if args.plain else ("├─", "└─")
     for f in shown:
-        row = [literal(f["mount"]), literal(f"{size(f['used_bytes'])} / {size(f['total_bytes'])}"), literal(size(f["free_bytes"])),
+        mount = literal(f["mount"])
+        members = [backing_paths[path] for path in dict.fromkeys(f.get("backing_mounts", ())) if path in backing_paths]
+        if members:
+            branches = Table.grid(padding=0)
+            branches.add_column(width=5, no_wrap=True)
+            branches.add_column(overflow="fold")
+            for index, path in enumerate(members, 1):
+                connector = end if index == len(members) else fork
+                branches.add_row(literal(f"  {connector} ", "dim"), literal(path))
+            mount = Group(mount, branches)
+        row = [mount, literal(f"{size(f['used_bytes'])} / {size(f['total_bytes'])}"), literal(size(f["free_bytes"])),
                gauge(f["percent"], args, width=6) if terminal_width >= 78 else percent(f["percent"])]
         if args.full:
             row.insert(1, literal(f"{f['device']} / {f['type']}"))
