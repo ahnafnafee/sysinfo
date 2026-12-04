@@ -26,14 +26,53 @@ class StorageTests(TestCase):
         usage = SimpleNamespace(total=28 * 1024 ** 4, used=1024 ** 3, free=27 * 1024 ** 4, percent=0.1)
         with patch.object(app.sys, "platform", "linux"), \
                 patch.object(app.psutil, "disk_partitions", side_effect=[[disk], [disk, pool, portal, pool]]) as partitions, \
-                patch.object(app.psutil, "disk_usage", return_value=usage) as disk_usage:
+                patch.object(app.psutil, "disk_usage", return_value=usage) as disk_usage, \
+                patch.object(app.os, "getxattr", create=True,
+                             side_effect=[b"none", b"/srv/disks/one=RW,1024:/srv/other/subdir=RO:/srv/name=with=NC"]) as xattr:
             filesystems = app.mounted_filesystems()
+
+        self.assertEqual(xattr.call_args_list, [
+            call("/srv/storage/.mergerfs", "user.mergerfs.statfs_ignore"),
+            call("/srv/storage/.mergerfs", "user.mergerfs.branches"),
+        ])
+        self.assertEqual(filesystems[1]["backing_mounts"], ["/srv/disks/one", "/srv/other/subdir", "/srv/name=with"])
 
         self.assertEqual(partitions.call_args_list, [call(), call(all=True)])
         self.assertEqual(disk_usage.call_args_list, [call(disk.mountpoint), call(pool.mountpoint)])
         self.assertEqual([(row["mount"], row["type"]) for row in filesystems],
                          [(disk.mountpoint, disk.fstype), (pool.mountpoint, pool.fstype)])
         self.assertEqual(filesystems[1]["total_bytes"], usage.total)
+
+    def test_storage_views_skip_only_complete_mergerfs_backing_mounts(self):
+        data = fixture()
+        base = data["filesystems"][0]
+        data["filesystems"].extend([
+            {**base, "mount": "/srv/disks/one", "percent": 80},
+            {**base, "mount": "/srv/other"},
+            {**base, "mount": "/srv/storage", "device": "pool", "type": "fuse.mergerfs",
+             "backing_mounts": ["/srv/disks/one", "/srv/other/subdir"]},
+        ])
+        args = arguments(sections=["storage"], full=True)
+        _, output = render(app.Group(*app.storage_tables(data, args)), width=130)
+        self.assertIn("/srv/storage", output)
+        self.assertIn("/srv/other", output)
+        self.assertNotIn("/srv/disks/one", output)
+
+        keys = {metric["key"] for metric in app.graph_metrics(data, args)}
+        self.assertIn(("storage", "/srv/storage"), keys)
+        self.assertNotIn(("storage", "/srv/disks/one"), keys)
+        self.assertEqual(len(data["filesystems"]), 4)
+
+    def test_mergerfs_mounts_remain_visible_when_capacity_coverage_is_unknown(self):
+        with patch.object(app.os, "getxattr", side_effect=OSError, create=True):
+            self.assertEqual(app.mergerfs_branches("/srv/storage"), [])
+        with patch.object(app.os, "getxattr", return_value=b"ro", create=True):
+            self.assertEqual(app.mergerfs_branches("/srv/storage"), [])
+        data = {"filesystems": [
+            {"mount": "/srv/storage", "type": "fuse.mergerfs"},
+            {"mount": "/srv/disks/one", "type": "ext4"},
+        ]}
+        self.assertEqual(app.displayed_filesystems(data), data["filesystems"])
 
 
 class WindowsTests(TestCase):

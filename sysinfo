@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import posixpath
 import select
 import shlex
 import socket
@@ -408,6 +409,26 @@ class GpuReader:
         return devices, sorted(processes.values(), key=lambda p: (p["gpu_index"], -(p["vram_bytes"] or 0))), notes
 
 
+def mergerfs_branches(mount):
+    control = posixpath.join(mount, ".mergerfs")
+    try:
+        # A pool that excludes branches from its capacity may need their rows.
+        if os.getxattr(control, "user.mergerfs.statfs_ignore") != b"none":
+            return []
+        branches = os.fsdecode(os.getxattr(control, "user.mergerfs.branches"))
+    except OSError:
+        return []
+
+    paths = []
+    for spec in branches.split(":"):
+        path, separator, options = spec.rpartition("=")
+        if not separator or options.split(",", 1)[0] not in {"RW", "RO", "NC"}:
+            path = spec
+        if posixpath.isabs(path):
+            paths.append(posixpath.normpath(path))
+    return paths
+
+
 def mounted_filesystems():
     partitions = psutil.disk_partitions()
     if sys.platform.startswith("linux"):
@@ -422,12 +443,22 @@ def mounted_filesystems():
             continue
         try:
             usage = psutil.disk_usage(part.mountpoint)
-            filesystems.append({"device": part.device, "mount": part.mountpoint, "type": part.fstype,
-                                "total_bytes": usage.total, "used_bytes": usage.used,
-                                "free_bytes": usage.free, "percent": usage.percent})
         except OSError:
             continue
+        filesystem = {"device": part.device, "mount": part.mountpoint, "type": part.fstype,
+                      "total_bytes": usage.total, "used_bytes": usage.used,
+                      "free_bytes": usage.free, "percent": usage.percent}
+        if sys.platform.startswith("linux") and part.fstype == "fuse.mergerfs":
+            filesystem["backing_mounts"] = mergerfs_branches(part.mountpoint)
+        filesystems.append(filesystem)
     return filesystems
+
+
+def displayed_filesystems(data):
+    filesystems = data["filesystems"]
+    backing_mounts = {path for filesystem in filesystems for path in filesystem.get("backing_mounts", ())}
+    return [filesystem for filesystem in filesystems if filesystem["type"] == "fuse.mergerfs"
+            or posixpath.normpath(filesystem["mount"]) not in backing_mounts]
 
 
 class Sampler:
@@ -1169,7 +1200,7 @@ class LiveHistory:
             used, total = gpu_memory(g)
             values[("gpu", g["uuid"], "load")] = g["gpu_percent"]
             values[("gpu", g["uuid"], "vram")] = 100 * used / total if total and used is not None else None
-        for f in data["filesystems"]:
+        for f in displayed_filesystems(data):
             values[("storage", f["mount"])] = f["percent"]
         for nic in data["network"]:
             values[("network", nic["name"], "rx")] = nic["rx_bytes_per_second"]
@@ -1221,7 +1252,7 @@ def graph_metrics(data, args):
                 leader = max(owners, key=lambda u: u[key] or 0)
                 add(f"{leader['user']} {label}", ("user", leader["user"], key), style, user=leader["user"])
     if "storage" in args.sections:
-        for f in sorted(data["filesystems"], key=lambda f: -f["percent"])[:4 if args.full else 2]:
+        for f in sorted(displayed_filesystems(data), key=lambda f: -f["percent"])[:4 if args.full else 2]:
             add(f["mount"] + " used", ("storage", f["mount"]), "yellow")
     if "network" in args.sections:
         nics = [n for n in data["network"] if n["ipv4"]] or data["network"]
@@ -1444,7 +1475,7 @@ def storage_tables(data, args, compact=False, limit=None, terminal_width=80):
     cols = [("Mount", False), ("Used / total", True), ("Free", True), ("Used%", True)]
     if args.full:
         cols.insert(1, ("Device / FS", False))
-    rows = sorted(data["filesystems"], key=lambda f: f["mount"])
+    rows = sorted(displayed_filesystems(data), key=lambda f: f["mount"])
     shown = rows if limit is None else sorted(rows, key=lambda f: -f["percent"])[:limit]
     title = "Mounted filesystems" + (f" · {len(shown)}/{len(rows)} by usage" if len(shown) < len(rows) else "")
     t = table(title, cols, args, compact)
@@ -1544,7 +1575,7 @@ def watch_view(data, args, console, history=None, scroll=None):
     gpu_count = sum(1 for p in data["gpu_processes"] if args.user is None or p["user"] == args.user)
     limits = {"gpu": gpu_count if args.full else min(gpu_count, args.top), "processes": min(len(selected_processes(data, args)), args.top),
               "users": len(user_totals(data, args)) if args.full else args.top,
-              "storage": len(data["filesystems"]), "network": len(data["network"])}
+              "storage": len(displayed_filesystems(data)), "network": len(data["network"])}
     active = []
     if "gpu" in args.sections:
         active.append("gpu")
