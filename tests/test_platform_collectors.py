@@ -18,6 +18,24 @@ from sysinfo_platform import (Adapter, AdapterLuid, DisplayAdapterName, KeyEvent
                               gpu_instances, virtual_display, windows_gpu_sample, windows_key)
 
 
+class StorageTests(TestCase):
+    def test_linux_includes_mergerfs_alongside_block_filesystems(self):
+        disk = SimpleNamespace(device="/dev/nvme1n1p1", mountpoint="/srv/disks/one", fstype="ext4")
+        pool = SimpleNamespace(device="storage-pool", mountpoint="/srv/storage", fstype="fuse.mergerfs")
+        portal = SimpleNamespace(device="portal", mountpoint="/run/user/1000/doc", fstype="fuse.portal")
+        usage = SimpleNamespace(total=28 * 1024 ** 4, used=1024 ** 3, free=27 * 1024 ** 4, percent=0.1)
+        with patch.object(app.sys, "platform", "linux"), \
+                patch.object(app.psutil, "disk_partitions", side_effect=[[disk], [disk, pool, portal, pool]]) as partitions, \
+                patch.object(app.psutil, "disk_usage", return_value=usage) as disk_usage:
+            filesystems = app.mounted_filesystems()
+
+        self.assertEqual(partitions.call_args_list, [call(), call(all=True)])
+        self.assertEqual(disk_usage.call_args_list, [call(disk.mountpoint), call(pool.mountpoint)])
+        self.assertEqual([(row["mount"], row["type"]) for row in filesystems],
+                         [(disk.mountpoint, disk.fstype), (pool.mountpoint, pool.fstype)])
+        self.assertEqual(filesystems[1]["total_bytes"], usage.total)
+
+
 class WindowsTests(TestCase):
     def test_perflib_instance_bounds_and_64_bit_reading(self):
         name = "adapter".encode("utf-16le") + b"\0\0"

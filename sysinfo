@@ -408,6 +408,28 @@ class GpuReader:
         return devices, sorted(processes.values(), key=lambda p: (p["gpu_index"], -(p["vram_bytes"] or 0))), notes
 
 
+def mounted_filesystems():
+    partitions = psutil.disk_partitions()
+    if sys.platform.startswith("linux"):
+        # psutil's default filter omits mergerfs because it has no block device.
+        mountpoints = {part.mountpoint for part in partitions}
+        pools = {part.mountpoint: part for part in psutil.disk_partitions(all=True)
+                 if part.fstype == "fuse.mergerfs" and part.mountpoint not in mountpoints}
+        partitions.extend(pools.values())
+    filesystems = []
+    for part in partitions:
+        if part.device.startswith("/dev/loop") or part.fstype in {"squashfs", "tmpfs"}:
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            filesystems.append({"device": part.device, "mount": part.mountpoint, "type": part.fstype,
+                                "total_bytes": usage.total, "used_bytes": usage.used,
+                                "free_bytes": usage.free, "percent": usage.percent})
+        except OSError:
+            continue
+    return filesystems
+
+
 class Sampler:
     def __init__(self, specs, short_sections=None):
         self.short_sections = short_sections
@@ -479,17 +501,7 @@ class Sampler:
                 except psutil.Error:
                     if identity:
                         p["command"] = identity["name"]
-        filesystems = []
-        for part in psutil.disk_partitions() if self.collect_storage else []:
-            if part.device.startswith("/dev/loop") or part.fstype in {"squashfs", "tmpfs"}:
-                continue
-            try:
-                usage = psutil.disk_usage(part.mountpoint)
-                filesystems.append({"device": part.device, "mount": part.mountpoint, "type": part.fstype,
-                                    "total_bytes": usage.total, "used_bytes": usage.used,
-                                    "free_bytes": usage.free, "percent": usage.percent})
-            except OSError:
-                continue
+        filesystems = mounted_filesystems() if self.collect_storage else []
         interfaces = self.network_sample(notes) if self.net is not None else []
         now = time.monotonic()
         elapsed = now - self.last
